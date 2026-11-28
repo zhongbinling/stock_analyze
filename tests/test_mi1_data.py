@@ -222,10 +222,14 @@ def test_build_aggregates_each_day_and_is_idempotent(dbs):
     # 家数: 第 1 天沪市只有 600001; 第 2、4 天多一只隔日有行情的 600002; 第 4 天起多科创板新股
     assert (sh[d1]["n"], sh[d2]["n"], sh[d2]["down"], sh[d4]["n"]) == (1, 2, 1, 3)
     assert sh[d1]["amt"] == pytest.approx(1000 * 1000)      # 千元 → 元
-    # 主力净流入: 资金流表 2007 年才有的那种情形 — 之前的日子记 0; 万元 → 元; 净流出为负
-    assert sh[d4]["mf_net"] == 0
+    # 主力净流入: 资金流表还没覆盖到的日子(2007 年才有的那种情形)留空 — 不写成 0(页面上"还没有数"与"净流入 0"
+    # 要分得开); 万元 → 元; 净流出为负
+    assert sh[d4]["mf_net"] is None
     assert sh["2026-01-09"]["mf_net"] == pytest.approx(20000.0)    # 资金流表从这一天起有数
     assert sh["2026-01-12"]["mf_net"] == pytest.approx(-20000.0)
+    # 这一天资金流表里有行, 但只是沪市那一只的: 没有任何个股有资金流的板块同样留空
+    for b in ("SZ", "CYB", "KCB"):
+        assert all(r["mf_net"] is None for r in _rows(dbs, b)), b
     kcb = {r["date"]: r for r in rows if r["board"] == "KCB"}
     assert len(kcb) == 7 and kcb["2026-01-08"]["up"] == 1
     assert kcb["2026-01-08"]["strong"] == 0                  # 上市首日 +44%: 不计强弱势
@@ -256,7 +260,7 @@ def test_build_incremental_only_rewrites_from_start(dbs):
 
 
 def test_build_without_moneyflow_table(dbs):
-    """个股资金流表还没建(新环境): 成交与广度照常聚合, 主力净流入记 0"""
+    """个股资金流表还没建(新环境): 成交与广度照常聚合, 主力净流入留空(不是 0)"""
     _mk_raw(dbs)
     con = sqlite3.connect(str(dbs["raw"]))
     con.execute("DROP TABLE moneyflow")
@@ -264,7 +268,28 @@ def test_build_without_moneyflow_table(dbs):
     con.close()
     BD.build(DAYS[0], sqlite3.connect(str(dbs["sent"])), sqlite3.connect(str(dbs["raw"])))
     rows = _rows(dbs)
-    assert len(rows) == 37 and all(r["mf_net"] == 0 for r in rows)
+    assert len(rows) == 37 and all(r["mf_net"] is None for r in rows)
+
+
+def test_build_fills_mf_net_once_the_flow_data_arrives(dbs):
+    """聚合时当天的个股资金流还没入库(更新链里资金流排在板块聚合之后时的情形, 或源端发布晚): 这一天的主力净流入
+    留空 — 写成 0 的话页面上会是一条掉到 0 的柱子、右侧面板写"+0.0", 要等到第二天的回看才自愈;
+    资金流入库之后再聚合, 这一天就有了"""
+    _mk_raw(dbs)
+    con = sqlite3.connect(str(dbs["raw"]))
+    con.execute("DELETE FROM moneyflow WHERE trade_date=?", (DAYS[-1],))
+    con.commit()
+    con.close()
+    BD.build(DAYS[4], sqlite3.connect(str(dbs["sent"])), sqlite3.connect(str(dbs["raw"])))
+    sh = {r["date"]: r["mf_net"] for r in _rows(dbs, "SH")}
+    iso = lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}"                      # noqa: E731
+    assert sh[iso(DAYS[-1])] is None and sh[iso(DAYS[-2])] == pytest.approx(20000.0)
+    con = sqlite3.connect(str(dbs["raw"]))
+    con.execute("INSERT OR REPLACE INTO moneyflow VALUES(?,?,?,?,?,?)", ("600001.SH", DAYS[-1], 0.5, 1.0, 0.5, 2.0))
+    con.commit()
+    con.close()
+    BD.build(DAYS[-3], sqlite3.connect(str(dbs["sent"])), sqlite3.connect(str(dbs["raw"])))
+    assert _rows(dbs, "SH")[-1]["mf_net"] == pytest.approx(-20000.0)     # 回看窗口里再聚合一次: 补上
 
 
 def test_build_direction_follows_prices_not_source_pct(dbs):
@@ -468,12 +493,15 @@ def test_update_chain_mounts_new_steps(monkeypatch):
     assert seen[1][0][2] == ("sentiment",)                  # 评分重算不抓数据
 
 
-def test_fetch_sw_daily_runs_boards_after_raw(monkeypatch, dbs):
+def test_fetch_sw_daily_runs_boards_after_raw_and_flow(monkeypatch, dbs):
+    """步骤顺序: 先有个股日线, 再聚合板块; 板块聚合排在个股资金流入库之后 — 板块日表里的主力净流入要用当天的
+    资金流, 排在它前面的话当天的值只能留空(11-28 实测: 那时写成 0, 页面上最新一天是"+0.0", 第二天才自愈)"""
     order = []
     fake_mods = {"raw_daily": type("M", (), {"backfill": staticmethod(lambda s: order.append("raw") or True)})(),
                  "boards": type("M", (), {"build": staticmethod(lambda s: order.append("boards:" + s) or True)})(),
                  "sw_pool": type("M", (), {"build": staticmethod(lambda s: True), "overlay": staticmethod(lambda s: True)})(),
-                 "sw_fflow": type("M", (), {"backfill": staticmethod(lambda s: True), "agg": staticmethod(lambda s: True)})(),
+                 "sw_fflow": type("M", (), {"backfill": staticmethod(lambda s: order.append("fflow") or True),
+                                            "agg": staticmethod(lambda s: True)})(),
                  "sw_index_comp": type("M", (), {"build": staticmethod(lambda s: True)})(),
                  "sw_bars": type("M", (), {"refresh": staticmethod(lambda: True)})()}
     import builtins
@@ -485,9 +513,9 @@ def test_fetch_sw_daily_runs_boards_after_raw(monkeypatch, dbs):
         return real_import(name, *a, **k)
     monkeypatch.setattr(builtins, "__import__", fake_import)
     assert FD.fetch_sw_daily(lookback=10) is True
-    assert order[0] == "raw" and order[1].startswith("boards:")   # 先有个股日线, 再聚合板块
     import datetime as dt
-    assert order[1] == "boards:" + (dt.date.today() - dt.timedelta(days=10)).strftime("%Y%m%d")
+    boards = "boards:" + (dt.date.today() - dt.timedelta(days=10)).strftime("%Y%m%d")
+    assert order[0] == "raw" and order[1] == "fflow" and order[2] == boards   # 个股日线 → 资金流 → 板块聚合
 
 
 def test_market_datasets_and_gap_scan(dbs, monkeypatch):

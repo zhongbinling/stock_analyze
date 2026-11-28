@@ -22,7 +22,8 @@
 不是"强势股"); 涨跌家数照常计。
 
 表 board_daily: 每板块每日一行, 金额单位元(成交额、主力净流入 = 大单+超大单买入−卖出,
-与 sw_fflow 同口径)。
+与 sw_fflow 同口径)。主力净流入在"当天这个板块一只个股的资金流数据都没有"时留空(NULL): 资金流 2007 年
+才有、源端盘后才发布、更新链里入库可能晚于聚合 — 留空页面上才分得开"还没有数"与"净流入 0"。
 
 用法: python boards.py build [--start 20050101]     # 回补; 日增由 fetch_daily.fetch_sw_daily 挂载
 """
@@ -95,6 +96,7 @@ def day_stats(rows, d_ymd, st=None, first_idx=None, day_no=None, mf=None,
     prev_strong = prev_strong or {}
     prev_zt = prev_zt or {}
     acc = {b: dict.fromkeys(COLS, 0) for b in BOARDS}
+    mf_n = dict.fromkeys(BOARDS, 0)       # 各板块当天有资金流数据的个股数(一只都没有的板块, 主力净流入留空)
     lim = SP._day_flags([(r[0], r[1], r[2], r[3]) for r in rows], d_ymd, st=st)
     today_strong = dict.fromkeys(BOARDS, 0)
     today_zt = dict.fromkeys(BOARDS, 0)
@@ -118,7 +120,7 @@ def day_stats(rows, d_ymd, st=None, first_idx=None, day_no=None, mf=None,
         zt, dt, zb = lim.get(ts, (False, False, False))
         zs = zt_streak.get(ts, 0) + 1 if zt and cont else (1 if zt else 0)
         zt_streak[ts] = zs
-        net = (mf or {}).get(ts)
+        net = None if mf is None else mf.get(ts)
         for b in bs:
             a = acc[b]
             a["n"] += 1
@@ -144,12 +146,19 @@ def day_stats(rows, d_ymd, st=None, first_idx=None, day_no=None, mf=None,
             a["zb"] += zb
             if amt:
                 a["amt"] += float(amt) * 1000.0          # 千元 → 元
-            if net:
+            if net is not None:
                 a["mf_net"] += float(net)
+                mf_n[b] += 1
     for b, a in acc.items():
         a["prev_strong"] = prev_strong.get(b, 0)
         a["prev_zt"] = prev_zt.get(b, 0)
-    return {"stats": acc, "strong": today_strong, "zt": today_zt}
+    return {"stats": acc, "strong": today_strong, "zt": today_zt, "mf_n": mf_n}
+
+
+def _mf_net(a, n_with_flow):
+    """主力净流入(元, 取整); 当天这个板块一只个股的资金流数据都没有(源端还没发布 / 那时还没覆盖到)→ None。
+    不写 0: 页面上"还没有数"要留空, 写成 0 就成了一条掉到 0 的柱子、右侧面板上的"+0.0" """
+    return round(a["mf_net"], 0) if n_with_flow else None
 
 
 def check_rows(rows) -> str:
@@ -227,7 +236,8 @@ def build(start="20050101", sent=None, raw=None) -> bool:
             if d < start:
                 continue                                   # 预热: 只推进状态
             d_iso = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
-            batch = [(b, d_iso) + tuple(int(a[c]) if c not in ("amt", "mf_net") else round(a[c], 0)
+            batch = [(b, d_iso) + tuple(int(a[c]) if c not in ("amt", "mf_net") else
+                                        (_mf_net(a, out["mf_n"][b]) if c == "mf_net" else round(a[c], 0))
                                         for c in COLS)
                      for b, a in out["stats"].items() if a["n"]]
             why = check_rows(batch)

@@ -219,6 +219,14 @@ def test_tab_aux_series(env):
         assert aux["etf_flow"] == [None] + [round(1e5 * close / 1e4, 2)] * (N - 1)   # 每天多 10 亿份
         assert len(aux["mf"]) == N and aux["mf"][0] == 0.0 and aux["mf"][-1] == round((N - 1) * 1e6 / 1e8, 2)
     assert "510050.SH" not in a["aux"]["etf"]                         # 510050 不属于任何指数页签
+    # 某一天的主力净流入在库里是空(聚合时当天的个股资金流还没入库): 空着带进载荷 — 页面那一天不出柱子,
+    # 不会被读成"净流入 0"
+    con = sqlite3.connect(str(env["path"]))
+    con.execute("UPDATE board_daily SET mf_net=NULL WHERE board='SZ' AND date=?", (env["iso"][N - 2],))
+    con.commit()
+    con.close()
+    mf = _tab(VW.build_payload(CFG), "0.399001")["aux"]["mf"]
+    assert mf[N - 2] is None and mf[N - 3] == round((N - 3) * 1e6 / 1e8, 2) and mf[N - 1] == round((N - 1) * 1e6 / 1e8, 2)
 
 
 def test_mval_is_the_shanghai_copy_aligned_by_date(env):

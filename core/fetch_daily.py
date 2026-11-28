@@ -740,13 +740,15 @@ def fetch_sw_daily(lookback=10):
     from datetime import date, timedelta
     start = (date.today() - timedelta(days=lookback)).strftime("%Y%m%d")
     for name, fn in (("raw", lambda: __import__("raw_daily").backfill(start)),
-                     # MI-1: 板块级日表(沪/深/创业板/科创板的广度与强弱势结构), 指数情绪分的板块输入
-                     ("boards", lambda: __import__("boards").build(start)),
                      ("breadth", lambda: __import__("raw_daily").agg(start)),
                      ("pool-est", lambda: __import__("sw_pool").build(start)),
                      ("pool-official", lambda: __import__("sw_pool").overlay(start)),
                      ("fflow", lambda: __import__("sw_fflow").backfill(start)
                       and __import__("sw_fflow").agg(start)),
+                     # MI-1: 板块级日表(沪/深/创业板/科创板的广度与强弱势结构), 指数情绪分的板块输入。
+                     # 排在个股资金流入库之后: 表里的主力净流入要用当天的资金流, 排在它前面的话当天只能留空
+                     # (11-28 实测: 那时写成 0, 页面上最新一天是"+0.0", 要等第二天的回看才自愈)
+                     ("boards", lambda: __import__("boards").build(start)),
                      ("sic", lambda: __import__("sw_index_comp").build(start)),
                      # D1-24a: 官方日线增量(无ts_code全指单call) — 此前夜间
                      # 链不刷sw_daily, 近端缺口只能手工
