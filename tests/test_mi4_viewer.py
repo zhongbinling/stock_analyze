@@ -267,7 +267,7 @@ def test_viewer_page_behavior_including_mi4(tmp_path):
     js = (REPO / "tests" / "viewer_behavior.js").read_text(encoding="utf-8")
     n_cases = len(re.findall(r"^test\(", js, flags=re.M))
     n_mi4 = len(re.findall(r"(?m)^test\(.+(?:板块两融余额:|标的名单变化的标注:|没有板块级数据时|板块两融与成分股广度的悬停框|板块数据只有余额|成分股广度副图:|成分股广度的开关:)", js))
-    assert n_mi4 == 7 and n_cases == 39 and "ALL TESTS PASS passed 39" in out, out[-600:]
+    assert n_mi4 == 8 and n_cases == 40 and "ALL TESTS PASS passed 40" in out, out[-600:]
 
 
 def test_viewer_page_on_real_echarts_with_mi4(env4, tmp_path, monkeypatch):

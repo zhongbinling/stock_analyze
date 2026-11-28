@@ -292,6 +292,22 @@ def test_build_fills_mf_net_once_the_flow_data_arrives(dbs):
     assert _rows(dbs, "SH")[-1]["mf_net"] == pytest.approx(-20000.0)     # 回看窗口里再聚合一次: 补上
 
 
+def test_build_mf_net_is_zero_not_empty_when_the_flow_is_exactly_zero(dbs):
+    """某天板块里有资金流数据的个股只有一只、它的净额恰好是 0: 主力净流入是 0.0(有数据), 不是空 —
+    "有没有数据"看的是这一天有没有这一行的数据, 不看金额是不是 0(第四轮独立评审指出的测试缺口)"""
+    _mk_raw(dbs)
+    iso = lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}"                      # noqa: E731
+    con = sqlite3.connect(str(dbs["raw"]))
+    con.execute("DELETE FROM moneyflow WHERE trade_date=?", (DAYS[5],))
+    con.execute("INSERT OR REPLACE INTO moneyflow VALUES(?,?,?,?,?,?)", ("600001.SH", DAYS[5], 1.0, 1.0, 2.0, 2.0))
+    con.commit()                                                     # 买(超大 + 大) = 卖(超大 + 大) → 净额 0
+    con.close()
+    BD.build(DAYS[0], sqlite3.connect(str(dbs["sent"])), sqlite3.connect(str(dbs["raw"])))
+    sh = {r["date"]: r["mf_net"] for r in _rows(dbs, "SH")}
+    assert sh[iso(DAYS[5])] == 0.0 and sh[iso(DAYS[4])] == pytest.approx(20000.0)
+    assert sh[iso(DAYS[3])] is None                                  # 前一天还没有资金流数据: 空
+
+
 def test_build_direction_follows_prices_not_source_pct(dbs):
     """源端 pct_chg 与价格打架(脏数据)时, 涨跌方向按 收盘/前收 算 —
     照抄 pct_chg 会出现"强势家数 > 上涨家数", 整天的聚合都会被自检拒写"""

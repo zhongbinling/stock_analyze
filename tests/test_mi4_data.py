@@ -137,6 +137,11 @@ def test_check_rows_rejects_a_sudden_drop_in_stock_count(dbs):
         why = BM.check_rows([("CYB", "2026-11-28", 2.4e10, 5.0e8, 2.45e10, 1.0e9, 700)], con)
         assert "标的只数 700" in why and "2026-11-26" in why and "970" in why and "部分行" in why, why
         assert "标的只数 400" in BM.check_rows([("KCB", "2026-11-26", 1.4e10, 5.0e8, 1.45e10, 1.0e9, 400)], con)
+        # 库里已经有当天这一行(重写已有日子的场景): 比的仍是上一个交易日, 不能拿当天这一行比自己
+        con.execute("INSERT OR REPLACE INTO board_margin VALUES(?,?,?,?,?,?,?)",
+                    ("CYB", "2026-11-28", 2.4e10, 5.0e8, 2.45e10, 1.0e9, 700))
+        con.commit()
+        assert "2026-11-26" in BM.check_rows([("CYB", "2026-11-28", 2.4e10, 5.0e8, 2.45e10, 1.0e9, 700)], con)
         # 比的是同一个板块在日期上紧挨着的上一行(中间隔了几天也一样); 这个板块的第一天没有参照, 不拒
         assert BM.check_rows([("KCB", "2026-12-01", 1.4e10, 5.0e8, 1.45e10, 1.0e9, 607)], con) is None
         assert BM.check_rows([("CYB", "2013-01-31", 1.0e9, 0.0, 1.0e9, 0.0, 6)], con) is None

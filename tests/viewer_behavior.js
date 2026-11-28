@@ -163,8 +163,8 @@ const chart = {
   },
   convertToPixel(finder, value) {                 // 类目轴上的像素位置(线性的): 画图区横向 100 ~ 1100
     const dates = this.opt.xAxis[finder.xAxisIndex].data, n = dates.length;
-    const z = this.opt.dataZoom[0];
-    const lo = Math.max(0, Math.floor(z.start / 100 * n + 1e-6)), hi = Math.min(n - 1, Math.ceil(z.end / 100 * n - 1e-6) - 1);
+    const z = this.opt.dataZoom[0], s = z.start == null ? 0 : z.start, e = z.end == null ? 100 : z.end;   // 不写 = 0 / 100
+    const lo = Math.max(0, Math.floor(s / 100 * n + 1e-6)), hi = Math.min(n - 1, Math.ceil(e / 100 * n - 1e-6) - 1);
     return 100 + (dates.indexOf(value) - lo + 0.5) / (hi - lo + 1) * 1000;
   },
   hover(i) { (this._h.updateAxisPointer || []).forEach(f => f({axesInfo: [{axisDim: 'x', value: i}]})); },
@@ -180,10 +180,14 @@ function run(store, payload) {                       // 新开一个沙箱跑一
   const localStorage = {_m: Object.assign({}, store || {}),
     getItem(k) { return k in this._m ? this._m[k] : null; },
     setItem(k, v) { this._m[k] = String(v); }};
-  const ctx = vm.createContext({document, echarts, localStorage, window: {addEventListener() {}}, console});
+  const ctx = vm.createContext({document, echarts, localStorage, console,
+    window: {addEventListener(ev, fn) { (winHandlers[ev] = winHandlers[ev] || []).push(fn); }}});   // 记下 window 上的监听(resize 等)
+  winHandlersReset();
   vm.runInContext(script.replace('__PAYLOAD__', JSON.stringify(payload)), ctx);
   return {ctx, localStorage, G: expr => vm.runInContext(expr, ctx)};
 }
+const winHandlers = {};                        // 页面脚本在 window 上挂的监听(resize 等): 用例里按需触发
+const winHandlersReset = () => { for (const k of Object.keys(winHandlers)) delete winHandlers[k]; };
 const PAYLOAD = Object.assign(mkSh(), {tabs: [mkA(), mkB(), mkC()]});
 const win = R => {                                    // 当前缩放窗口覆盖的日期(与页面 zoomDates 同一个换算: 带容差)
   const z = chart.opt.dataZoom[1], n = R.G('D.n'), dates = R.G('D.dates');
@@ -875,6 +879,27 @@ test('标的名单变化的标注: 文字默认在线的左侧; 线离纵轴太�
                               ['D00199', '标的 73→74 只', [0, 23]]]);            // 第 0 行被占了 → 低一行; 不能为了留在第 0 行挪到右侧去
   $id('ckMargin').checked = false; $id('ckMargin').fire('change');           // 关掉两融面板: 这条序列不在图里了
   assert.equal(chart.opt.series.some(s => s.id === 'margin:B'), false);       // 标注排版不能把它(或一条只有标注的序列)又塞回图里
+});
+
+test('标的名单变化的标注: 页签第一次打开(图里还没有可恢复的缩放窗口, 也就没有缩放事件)与窗口大小变了之后, 也按像素位置排', () => {
+  const tabs = mi4Tabs();
+  const B = tabs[1];                                            // 创业板指: 200 个交易日, 画图区横向 100 ~ 1100
+  B.n = 200; B.dates = Array.from({length: 200}, (_, i) => 'D' + String(i).padStart(5, '0'));
+  B.aux.bmargin = [4339.5]; B.aux.bn = [];
+  B.aux.bm_marks = [['D00003', 34, 53], ['D00025', 6, 32], ['D00150', 583, 726]];
+  const layout = () => chart.opt.series.find(s => s.name === '创业板两融余额(亿)').markLine.data.map(d => [d.xAxis, d.label.offset]);
+  run({sentTabs_v1: 'B'}, Object.assign(mkSh(), {tabs}));       // 上次停在创业板指: 一打开就是这个页签, 没有 datazoom 事件
+  assert.deepEqual(layout(), [['D00003', [76, 12]], ['D00025', [73, 12]], ['D00150', [0, 12]]]);
+  // 第一条贴着纵轴 → 右侧; 第二条左侧与它在第 0 行上重叠, 右侧有空 → 右侧; 第三条离得远 → 左侧
+  const real = chart.convertToPixel;
+  chart.convertToPixel = (finder, value) => 100 + (B.dates.indexOf(value) + 0.5) * 2.5;   // 窗口变窄: 画图区只有 500px(一天 2.5px)
+  try {
+    assert.equal((winHandlers.resize || []).length, 1);                         // 页面在 window 上挂了 resize 监听
+    winHandlers.resize.forEach(f => f());
+    assert.deepEqual(layout(), [['D00003', [76, 12]], ['D00025', [73, 23]], ['D00150', [0, 12]]]);   // 第二条左侧放不下了 → 右侧第 1 行
+  } finally {
+    chart.convertToPixel = real;
+  }
 });
 
 test('没有板块级数据时(还没回补 / MI-4 之前的载荷): 两融副图照旧是交易所口径; 板块数据全是空值也按没有处理', () => {

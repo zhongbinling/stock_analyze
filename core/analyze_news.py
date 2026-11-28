@@ -41,6 +41,12 @@ def ensure_tables(conn):
     conn.commit()
 
 
+def _connect(path):
+    # 等锁 30 秒(与 fetch_news / server.macro 一致): macro.db 上还有新闻抓取、夜间修复链、页面上的事件编辑在并发写,
+    # sqlite3 默认只等 5 秒, 等不到就 database is locked
+    return sqlite3.connect(str(path), timeout=30)
+
+
 def _cfg(key, default=""):
     """读AppSetting(从macro.db或独立app.db — 这里直接走轻量文件)"""
     import os
@@ -89,7 +95,7 @@ def analyze_batch(batch_size: int = 5, db_path=None, cfg: dict = None) -> dict:
     if _is_paused():
         return {"analyzed": 0, "msg": "已暂停"}
     db_path = db_path or BASE / "data" / "macro.db"
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     ensure_tables(con)
     # 取待分析(无news_local记录或status=fail)
     rows = con.execute("""
@@ -149,6 +155,7 @@ def analyze_batch(batch_size: int = 5, db_path=None, cfg: dict = None) -> dict:
                 (news_id, "fail", json.dumps({"error": str(e)[:200]}),
                  cfg["model"], now))
             failed += 1
+        con.commit()   # 每分析完一条就提交: 下一条要去调模型(可能等一两分钟), 写锁不能横跨它(tests/test_db_lock_across_io.py)
     con.commit()
     # 统计
     pending = con.execute("""
@@ -166,7 +173,7 @@ def progress() -> dict:
     if not db_path.exists():
         return {"pending": 0, "done": 0, "fail": 0, "cloud_done": 0,
                 "cloud_pending": 0, "total_raw": 0}
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     try:
         ensure_tables(con)
         pending = con.execute("""
@@ -240,7 +247,7 @@ def analyze_cloud_batch(batch_size: int = 5, cfg: dict = None,
     if not cfg["enabled"] or not cfg["base_url"] or not cfg["model"]:
         return {"analyzed": 0, "msg": "云端AI未配置或未启用"}
     db_path = db_path or BASE / "data" / "macro.db"
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     ensure_tables(con)
     # 取L3+且有本地done分析、无cloud记录的
     rows = con.execute("""
@@ -299,6 +306,7 @@ def analyze_cloud_batch(batch_size: int = 5, cfg: dict = None,
                 (news_id, local_id, "fail",
                  json.dumps({"error": str(e)[:200]}), cfg["model"], now))
             failed += 1
+        con.commit()   # 每分析完一条就提交(同 analyze_batch)
     con.commit()
     pending = con.execute("""
         SELECT COUNT(*) FROM news_local l
@@ -314,7 +322,7 @@ def level_counts() -> dict:
     db_path = BASE / "data" / "macro.db"
     if not db_path.exists():
         return {"ai": {}, "manual": {}}
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     try:
         ensure_tables(con)
         out = {"ai": {}, "manual": {}}
@@ -336,7 +344,7 @@ def sync_event_content(path=None) -> int:
     富化后, 已分析过的事件内容同步跟上。幂等(富化后不再命中)。"""
     db_path = Path(path or BASE / "data" / "macro.db")
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     try:
         ensure_tables(con)
         now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -368,7 +376,7 @@ def dedup_events(path=None) -> int:
     本函数清存量并挂夜间链自愈。幂等。"""
     db_path = Path(path or BASE / "data" / "macro.db")
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = _connect(db_path)
     try:
         ensure_tables(con)
         cur = con.execute(

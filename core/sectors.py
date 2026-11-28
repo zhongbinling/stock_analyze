@@ -148,12 +148,12 @@ def refresh_fundflow(conn, force=False):
             return
     codes = _enabled_industries(conn)
     print(f"[sectors] 资金流刷新: {len(codes)} 板块")
-    t0, fails = time.time(), 0
+    t0, fails, fetched = time.time(), 0, []
     for i, code in enumerate(codes, 1):
         try:
             df = em_api.sector_fundflow(code)
             if not df.empty:
-                _upsert_fflow(conn, code, df)
+                fetched.append((code, df))
                 fails = 0
             else:
                 fails += 1
@@ -163,8 +163,10 @@ def refresh_fundflow(conn, force=False):
             print("  ✗✗ 连续失败(同域限流), 中断资金流; 稍后重跑续传")
             break
         time.sleep(0.2)
-        if i % 100 == 0:
-            conn.commit()
+    # 接口全部调完再写: 写一个板块就去调下一个板块的接口, 等于握着行情库的写锁横跨几百次接口调用
+    # (tests/test_db_lock_across_io.py)
+    for code, df in fetched:
+        _upsert_fflow(conn, code, df)
     conn.commit()
     print(f"[sectors] 资金流结束 {time.time()-t0:.0f}s")
 
@@ -232,8 +234,8 @@ def remap_pending(conn) -> int:
         n += len(rows)
         _unmatched.discard(name)     # 已成功映射, 从未匹配清单移除
     if n:
-        conn.commit()
         print(f"[sectors] 重映射 {n} 行 @行业名 → BK码")
+    conn.commit()
     return n
 
 
@@ -371,6 +373,7 @@ def _snapshot_updown(conn, today, snapshot):
                 "INSERT INTO sector_daily(code,date,up_count,down_count) VALUES(?,?,?,?) "
                 "ON CONFLICT(code,date) DO UPDATE SET up_count=excluded.up_count,"
                 "down_count=excluded.down_count", (code, today, up, down))
+        conn.commit()   # 写完就提交: 接下来要去刷新资金流(调接口), 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
     else:
         print(f"[sectors] 当日快照跳过({today} 非交易日, 周末不产生伪交易日行)")
 

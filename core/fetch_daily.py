@@ -724,6 +724,7 @@ def backfill_tushare(start: str = "20200102"):
                 if r.get("industry"):
                     b(r["industry"])["zb"] += 1
             _sec._write_pool_agg(conn, d, ind)
+            conn.commit()     # 每天写完就提交: 下一天还要调接口, 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
         prev_u = len(u)
         if i % 30 == 0:
             conn.commit()
