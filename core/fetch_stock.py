@@ -299,6 +299,7 @@ def refresh_daily(lookback: int = 7, path=None) -> int:
             total += len(rows)
             con.execute("UPDATE stock_pool SET last_daily=? WHERE ts_code=?",
                         (now, ts_code))
+            con.commit()   # 每只写完就提交: 下一只要去调接口, 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
         except Exception as e:                               # noqa: BLE001
             print(f"  ✗ {ts_code}: {str(e)[:60]}")
     con.commit()

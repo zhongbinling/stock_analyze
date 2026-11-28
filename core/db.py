@@ -82,9 +82,15 @@ CREATE TABLE IF NOT EXISTS sector_scores(       -- 板块温度结果(S6, 重算
 """
 
 
+BUSY_TIMEOUT_S = 30        # 等锁的秒数(sqlite3 默认 5 秒)
+
+
 def connect() -> sqlite3.Connection:
     DATA_DIR.mkdir(exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    # 等锁 30 秒, 与 macro / stock / realtime 各库一致。行情库是 delete 日志模式: 取写锁要等别的写入方放开,
+    # 提交要等所有读连接放开 — 等不过 5 秒就 database is locked, 整条更新链 / 修复链跟着中止(2026-11-28: 回测页
+    # 按需拉 ETF 份额时握着写锁调接口约 15 秒; 10-16 那次是同一个签名。见 tests/test_db_lock_across_io.py)
+    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_S)
     conn.executescript(SCHEMA)
     # 老库迁移: 新增列
     for col_def in ("jl_rate REAL", "yzt_count INTEGER", "zt_source TEXT"):

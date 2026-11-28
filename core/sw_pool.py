@@ -243,8 +243,8 @@ def overlay(start=OFFICIAL_START) -> bool:
             "INSERT OR REPLACE INTO sw_pool VALUES(?,?,?,?,?,?,?,?,?, 'official')",
             [(meta[idx][0], idx, meta[idx][1], d_iso, a[0], a[1], a[2], a[3], a[4])
              for idx, a in agg.items() if idx in meta])
+        sent.commit()    # 每一天写完就提交: 下一天要去调接口, 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
         if i % 50 == 0:
-            sent.commit()
             print(f"  [{i}/{len(todo)}] {time.time()-t0:.0f}s")
     sent.commit()
     raw.close()

@@ -33,32 +33,36 @@ def ensure_db(path=None):
 
 
 def refresh(path=None, lookback: int = 30) -> int:
-    """日增: fund_share近N日×(8只国家队ETF+深成指ETF)(每只1次调用)"""
+    """日增: fund_share近N日×(8只国家队ETF+深成指ETF)(每只1次调用)。
+    接口全部调完才开写事务: sqlite3 在第一条写语句时就取得写锁、到 commit 才释放, 边调接口边写的话
+    写锁会横跨后面几次接口调用(2026-11-28 实测约 15 秒), 期间别的写入方 — 更新链 / 修复链 —
+    等不到锁就 database is locked 中止(见 tests/test_db_lock_across_io.py)"""
     import datetime as dt
     if not T.has_token():
         return -1
     start = (dt.date.today() - dt.timedelta(days=lookback)).strftime("%Y%m%d")
     end = time.strftime("%Y%m%d")
     con = ensure_db(path)
-    total = 0
+    pending = []
     for code in ETF_ALL:
         try:
             df = T.call("fund_share", "ts_code,trade_date,fd_share",
                         ts_code=code, start_date=start, end_date=end)
-            rows = [(code, str(r["trade_date"]), float(r["fd_share"]))
-                    for _, r in df.iterrows()]
-            con.executemany(
-                "INSERT INTO etf_share(code,trade_date,fd_share) VALUES(?,?,?) "
-                "ON CONFLICT(code,trade_date) DO UPDATE SET "
-                "fd_share=excluded.fd_share", rows)
-            total += len(rows)
+            pending += [(code, str(r["trade_date"]), float(r["fd_share"]))
+                        for _, r in df.iterrows()]
         except Exception as e:  # noqa: BLE001
             print(f"  ✗ {code}: {str(e)[:50]}")
-    con.commit()
-    con.close()
-    if total:
-        print(f"[etf_flow] 份额: +{total}行")
-    return total
+    try:
+        con.executemany(
+            "INSERT INTO etf_share(code,trade_date,fd_share) VALUES(?,?,?) "
+            "ON CONFLICT(code,trade_date) DO UPDATE SET "
+            "fd_share=excluded.fd_share", pending)
+        con.commit()
+    finally:
+        con.close()
+    if pending:
+        print(f"[etf_flow] 份额: +{len(pending)}行")
+    return len(pending)
 
 
 _REF_CODE = ETF_CODES[0]          # 510050.SH: 最早上市, 作各年"应有行数"的参照

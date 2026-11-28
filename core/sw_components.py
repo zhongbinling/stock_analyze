@@ -65,9 +65,9 @@ def build(levels=LEVELS):
                     for _, r in df.iterrows()]
             conn.executemany(
                 "INSERT OR REPLACE INTO sw_components VALUES(?,?,?,?,?,?,?)", rows)
+            conn.commit()    # 每个指数写完就提交: 下一个指数要去调接口, 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
             total += len(rows)
             if i % 40 == 0:
-                conn.commit()
                 print(f"  [{i}/{len(cls)}] {time.time()-t0:.0f}s 累计{total}区间")
         conn.commit()
     conn.commit()

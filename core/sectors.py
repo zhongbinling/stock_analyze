@@ -46,7 +46,7 @@ def refresh_lists(conn) -> dict:
             if kind == "industry":
                 snapshot[code] = (r.get("f104"), r.get("f105"))
         print(f"[sectors] 清单 {kind}: {len(rows)} 个")
-    conn.commit()
+        conn.commit()       # 每种清单写完就提交: 下一种清单要去调接口, 写锁不能横跨接口调用(tests/test_db_lock_across_io.py)
     return snapshot
 
 

@@ -30,7 +30,7 @@ _DAILY_FIELDS = "ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg
 def raw_connect():
     import sqlite3
     RAW_DB.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(str(RAW_DB))
+    conn = sqlite3.connect(str(RAW_DB), timeout=30)     # 等锁 30 秒, 同 db.connect(): 默认的 5 秒不够等
     conn.execute("""CREATE TABLE IF NOT EXISTS daily(
       ts_code TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL,
       pre_close REAL, change REAL, pct_chg REAL, vol REAL, amount REAL,
