@@ -92,6 +92,12 @@ def test_aggregate_sums_board_stocks_only():
     dead = _detail("20261126", ["300001.SZ"], base=1.0)
     dead[["rzye", "rqye", "rzrqye"]] = float("nan")
     assert BM.aggregate(dead) == {}
+    # 融资余额为空、融券 / 两融余额有值的个股照样算标的(三项里任何一项有值就算): 融资按 0 计,
+    # 两融余额缺的那一行用 融资 + 融券 补 — 只看融资余额的话这一行会被整行漏掉
+    odd = pd.DataFrame({"trade_date": ["20261126"] * 3, "ts_code": ["300001.SZ", "300002.SZ", "300003.SZ"],
+                        "rzye": [float("nan"), float("nan"), 100.0], "rqye": [4.0, 0.0, 1.0],
+                        "rzrqye": [float("nan"), 9.0, 101.0], "rzmre": [7.0, 0.0, 10.0]})
+    assert BM.aggregate(odd) == {"CYB": (100.0, 5.0, 114.0, 17.0, 3)}
     assert set(BM.BOARDS) == {"CYB", "KCB"} and BM.FIRST == {"CYB": "20130131", "KCB": "20190722"}
 
 
@@ -113,6 +119,30 @@ def test_check_rows_rejects_bad_batch(dbs):
     assert "超过所在交易所" in BM.check_rows([("KCB", "2026-11-26", 9.9e10, 0.0, 9.9e10, 0.0, 5)], con)
     assert BM.check_rows([("KCB", "2026-11-25", 1.0, 0.0, 1.0, 0.0, 1)], con) is None
     con.close()
+
+
+def test_check_rows_rejects_a_sudden_drop_in_stock_count(dbs):
+    """标的只数骤降守卫: 当天的只数比库里这个板块上一行的只数少了 20% 以上就拒写 — 接口只回了这一天的部分行时
+    (服务端单页上限变低等)余额会被静默少算, 算术自检、交易所校验、体检(只看这一天有没有行)都看不出来。
+    生产库里只数的单日最大降幅是 6.9%(2017-03-20), 20% 的线一天都不会误触"""
+    con = DB.connect()
+    con.executescript(BM.SCHEMA)
+    con.executemany("INSERT INTO board_margin VALUES(?,?,?,?,?,?,?)", [
+        ("CYB", "2026-11-25", 3.2e10, 5.0e8, 3.25e10, 1.0e9, 975), ("CYB", "2026-11-26", 3.2e10, 5.0e8, 3.25e10, 1.0e9, 970),
+        ("KCB", "2026-11-25", 2.0e10, 5.0e8, 2.05e10, 1.0e9, 607)])
+    con.commit()
+    try:
+        assert BM.check_rows([("CYB", "2026-11-27", 3.0e10, 5.0e8, 3.05e10, 1.0e9, 900)], con) is None    # 正常范围的增减
+        assert BM.check_rows([("CYB", "2026-11-28", 2.5e10, 5.0e8, 2.55e10, 1.0e9, 776)], con) is None    # 正好少 20%: 不拒
+        why = BM.check_rows([("CYB", "2026-11-28", 2.4e10, 5.0e8, 2.45e10, 1.0e9, 700)], con)
+        assert "标的只数 700" in why and "2026-11-26" in why and "970" in why and "部分行" in why, why
+        assert "标的只数 400" in BM.check_rows([("KCB", "2026-11-26", 1.4e10, 5.0e8, 1.45e10, 1.0e9, 400)], con)
+        # 比的是同一个板块在日期上紧挨着的上一行(中间隔了几天也一样); 这个板块的第一天没有参照, 不拒
+        assert BM.check_rows([("KCB", "2026-12-01", 1.4e10, 5.0e8, 1.45e10, 1.0e9, 607)], con) is None
+        assert BM.check_rows([("CYB", "2013-01-31", 1.0e9, 0.0, 1.0e9, 0.0, 6)], con) is None
+    finally:
+        con.close()
+    assert BM.check_rows([("CYB", "2026-11-28", 2.4e10, 5.0e8, 2.45e10, 1.0e9, 700)]) is None    # 不给 conn: 只做算术自检
 
 
 def test_fetch_day_pages_until_a_short_page(monkeypatch):
@@ -239,6 +269,26 @@ def test_run_does_not_write_a_day_the_guard_rejects(dbs, monkeypatch):
     assert BM.run("20130101") is False
     have = [r["date"] for r in _bm_rows(dbs, "CYB")]
     assert "2013-02-04" not in have and len(have) == 5             # 被拒的那天不写, 其余照常
+
+
+def test_run_does_not_write_a_day_whose_stock_count_suddenly_drops(dbs, monkeypatch, capsys):
+    """某一天的标的只数比上一个交易日少了 20% 以上(接口只回了这一天的部分行): 这一天不写、日志里写明原因,
+    如实报失败 — 重跑时再把这一天取全(见 check_rows 的骤降守卫)"""
+    _tdays(["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"])
+    cyb = ["300%03d.SZ" % i for i in range(975)]
+    kcb = ["688%03d.SH" % i for i in range(607)]
+    short = {"20261125"}
+
+    def fake_call(api, fields, **kw):
+        return _detail(kw["trade_date"], (cyb[:700] if kw["trade_date"] in short else cyb) + kcb)
+    monkeypatch.setattr(BM.T, "call", fake_call)
+    assert BM.run("20261124") is False
+    assert {r["date"]: r["n"] for r in _bm_rows(dbs, "CYB")} == {
+        "2026-11-24": 975, "2026-11-26": 975, "2026-11-27": 975}     # 少了 28% 的那一天不写
+    out = capsys.readouterr().out
+    assert "✗ 20261125: RuntimeError: 拒写 20261125" in out and "标的只数 700" in out and "部分行" in out
+    short.clear()
+    assert BM.run("20261124") is True and len(_bm_rows(dbs, "CYB")) == 4   # 接口回全了: 这一天补上
 
 
 def test_run_does_not_write_half_a_day_when_only_one_exchange_comes_back(dbs, monkeypatch, capsys):
@@ -527,6 +577,33 @@ def test_build_with_empty_inputs(dbs, capsys):
     _mk_snaps("000688.SH", [("2030-01-11", [D])])
     assert IB.build("20260101", cfg=CFG)["1.000688"] == 0          # 快照日还在个股日线之后(未来)
     assert "没有成分股快照" in capsys.readouterr().out
+
+
+def test_build_without_a_start_recomputes_from_2010(dbs):
+    """不带起始日: build() / build_run() 自 2010-01-01 起全量重算(命令行 index_breadth.py build 不带 --start 走的就是它)。
+    默认起点要是挪晚了, 早于它的那些年头的广度就不会重算"""
+    days = list(pd.bdate_range("2011-01-03", periods=25).strftime("%Y%m%d"))
+    con = RD.raw_connect()
+    con.executemany("INSERT OR REPLACE INTO daily(ts_code,trade_date,close,pre_close) VALUES(?,?,?,?)",
+                    [(A, d, 10.0 + 0.1 * i, 9.9 if i == 0 else 10.0 + 0.1 * (i - 1)) for i, d in enumerate(days)])
+    con.commit()
+    con.close()
+    _mk_snaps("399006.SZ", [("2011-01-03", [A])])
+    assert IB.build(cfg=CFG) == {"0.399001": 0, "0.399006": 25, "1.000688": 0}
+    assert [r["date"] for r in _breadth(dbs, "0.399006")] == [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in days]
+    con = sqlite3.connect(str(dbs["sent"]))
+    con.execute("DELETE FROM index_breadth")
+    con.commit()
+    con.close()
+    assert IB.build_run() is True and len(_breadth(dbs, "0.399006")) == 25
+
+
+def test_build_nc_counts_every_constituent_including_one_that_never_has_quotes(dbs):
+    """nc(快照里的成分股数)按名单算: 一只从来没有任何行情的成分股也计 — 它只是不计入当天有行情的只数 n"""
+    _mk_bars()
+    _mk_snaps("399006.SZ", [("2026-01-06", [A, B, "300999.SZ"])])
+    assert IB.build("20260101", cfg=CFG)["0.399006"] == 25
+    assert _tuple(_breadth(dbs, "0.399006")[-1]) == (2, 2, 2, 2, 3)
 
 
 def test_build_rejects_inconsistent_batch(dbs, monkeypatch):

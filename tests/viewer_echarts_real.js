@@ -73,8 +73,11 @@ function open(htmlPath, store) {                       // 在一个新上下文�
   };
   const localStorage = {_m: Object.assign({}, store || {}),
     getItem(k) { return k in this._m ? this._m[k] : null; }, setItem(k, v) { this._m[k] = String(v); }};
-  // ECharts 与页面脚本放在同一个上下文里; 给上下文一个 process, ECharts 靠它认出自己跑在 node 上、支持服务端渲染
-  const ctx = vm.createContext({document, localStorage, window: {addEventListener() {}}, console, process,
+  // ECharts 与页面脚本放在同一个上下文里; 给上下文一个 process, ECharts 靠它认出自己跑在 node 上、支持服务端渲染。
+  // 沙箱里的 console.error 记下来(真实浏览器里就是控制台里的红字), 用例末尾断言没有
+  const consoleErrors = [];
+  const quietConsole = Object.assign({}, console, {error: (...a) => consoleErrors.push(a.map(String).join(' '))});
+  const ctx = vm.createContext({document, localStorage, window: {addEventListener() {}}, console: quietConsole, process,
                                 setTimeout, clearTimeout, setInterval, clearInterval});
   vm.runInContext(fs.readFileSync(ECHARTS, 'utf8'), ctx);
   vm.runInContext(`
@@ -84,7 +87,7 @@ function open(htmlPath, store) {                       // 在一个新上下文�
     echarts.init = function () { return __realInit(null, null, {renderer: 'svg', ssr: true, width: 1400, height: 2300}); };
   `, ctx);
   vm.runInContext(script, ctx);
-  return {G: e => vm.runInContext(e, ctx), els, evtEls, localStorage, script};
+  return {G: e => vm.runInContext(e, ctx), els, evtEls, localStorage, script, consoleErrors};
 }
 
 const fills = svg => { const out = {}; for (const m of svg.matchAll(/fill="(#[0-9a-f]{6})"/g)) out[m[1]] = (out[m[1]] || 0) + 1; return out; };
@@ -209,6 +212,42 @@ if (process.argv[4]) {
     assert(bm.markLine && bm.markLine.data.length === 1 && bm.markLine.data[0].xAxis === G('D.dates[D.n - 300]')
            && bm.markLine.data[0].label.formatter === '标的 500→975 只', '标的扩容的标注 ' + JSON.stringify(bm.markLine && bm.markLine.data));
     assert(G('chart.renderToSVGString()').includes('标的 500→975 只'), '"标的 500→975 只"没画出来');
+    {
+      // 标注文字的朝向与行号由页面按像素位置排(fitBmMarks), 真实 ECharts 要照着画
+      const iso = G('D.dates'), nn = G('D.n');
+      const read = () => {                                          // → {文字: [x, y]}, 三条竖虚线的 x(升序)
+        const svg = G('chart.renderToSVGString()');
+        const txt = {};
+        for (const t of svg.match(/<text[^>]*>标的 [^<]*<\/text>/g) || [])
+          txt[t.replace(/<[^>]*>/g, '')] = t.match(/translate\(([-\d.]+) ([-\d.]+)\)/).slice(1).map(Number);
+        const lines = (svg.match(/<path[^>]*stroke="#b9aef0"[^>]*>/g) || []).map(p => Number(p.match(/d="M([-\d.]+)/)[1]));
+        return {txt, lines: lines.sort((a, b) => a - b)};
+      };
+      const NAMES = ['标的 6→32 只', '标的 54→53 只', '标的 53→194 只'];
+      const WIDTH = NAMES.map(s => G(`bmLabelWidth(${JSON.stringify(s)})`) + 4);      // 页面量出来的文字宽 + 4px 间距
+      const staggered = r => NAMES.every((s, i) => r.txt[s] && Math.abs(r.txt[s][1] - r.txt[NAMES[0]][1] - i * 11) < 0.01);
+      // 三处标注挨在窗口右缘: 右侧放不下, 文字在各自线的左侧(右端贴着线, 隔着 ECharts 默认的几像素间距);
+      // 文字区间互相重叠 → 一条比一条低 11px
+      G(`D.bmMarks = [[${JSON.stringify(iso[nn - 3])}, 6, 32], [${JSON.stringify(iso[nn - 2])}, 54, 53], [${JSON.stringify(iso[nn - 1])}, 53, 194]]`);
+      setChecked('ckMargin', false); setChecked('ckMargin', true);
+      let r = read();
+      assert(r.lines.length === 3 && r.lines[2] - r.lines[0] < 10, '三条竖线应挨在右缘: ' + JSON.stringify(r.lines));
+      const gap = r.lines[0] - (r.txt[NAMES[0]] || [0])[0];         // 文字与线之间的间距(ECharts 的默认值)
+      assert(gap > 3 && gap < 8 && NAMES.every((s, i) => r.txt[s] && Math.abs(r.lines[i] - r.txt[s][0] - gap) < 0.5)
+             && staggered(r), '右缘的标注: 文字右端应贴着各自的线、逐条低一行: ' + JSON.stringify(r));
+      // 三处标注挨在窗口左缘: 左侧放不下(会压到纵轴刻度), 文字改到各自线的右侧(文字宽 + 4px 间距), 仍然逐条低一行
+      G(`D.bmMarks = [[${JSON.stringify(iso[0])}, 6, 32], [${JSON.stringify(iso[1])}, 54, 53], [${JSON.stringify(iso[2])}, 53, 194]]`);
+      setChecked('ckMargin', false); setChecked('ckMargin', true);
+      r = read();
+      assert(r.lines.length === 3 && r.lines[0] < 150 && r.lines[2] - r.lines[0] < 10, '三条竖线应挨在左缘: ' + JSON.stringify(r.lines));
+      assert(NAMES.every((s, i) => r.txt[s] && Math.abs(r.txt[s][0] - (r.lines[i] - gap + WIDTH[i])) < 1.5) && staggered(r),
+             '左缘的标注: 文字应挪到线的右侧(文字宽 + 4px 间距)、逐条低一行: ' + JSON.stringify(r));
+      // 关掉两融面板再重排: 标注排版不能往图里塞一条只有标注的序列(真实 ECharts 对图里没有的 id 会新建序列)
+      setChecked('ckMargin', false);
+      assert(!G('chart.getOption().series').some(s => s.id === 'margin:0.399006'), '两融面板关掉后, 图里不该再出现这条序列');
+      setChecked('ckMargin', true);
+      assert(P.consoleErrors.length === 0, '控制台错误: ' + P.consoleErrors.slice(0, 3).join(' | '));
+    }
     // 指数页签上定域 0 ~ 100 的轴(成分股广度 + 两块全A分位)都不画最高一档"100%": 它正好落在面板标题那一行
     assert(n100(G('chart.renderToSVGString()')) === 0, '指数页签上不该出现"100%"刻度文字');
     const up = series().find(s => s.name === '成分股上涨占比%'), ma = series().find(s => s.name === '站上20日线占比%');

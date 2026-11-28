@@ -12,7 +12,8 @@ tushare margin_detail 按交易日返回全市场两融标的的明细(股票 + 
 表 board_margin(board, date, rzye, rqye, rzrqye, rzmre, n): 每板块每交易日一行, 金额单位元(同 margin_daily)。
 写库前自检: 各项非负、两融余额 ≈ 融资 + 融券、标的只数 ≥ 1、板块合计不超过所在交易所当日的两融余额
 (margin_daily)。明细合计本来就略低于交易所汇总(实测低 0.5% ~ 8%), 所以这道校验只能拦"单位错 / 取错板块"
-这类大错。
+这类大错。另有一道只数守卫: 当天的标的只数比库里的上一行少了 20% 以上就拒写 — 接口只回了这一天的部分行时
+(服务端单页上限变低等)余额会被静默少算, 上面几道都看不出来(生产库里只数的单日最大降幅是 6.9%)。
 
 单次取数的行数: 接口按 limit / offset 分页, 服务端单次上限的确切值未知(2026-11-26 一页返回过 4492 行)。
 页长取 4000 — 低于已经见过的单页行数, "不足一页就是最后一页"才成立: 一天不到 4000 行时只调一次,
@@ -22,6 +23,7 @@ tushare margin_detail 按交易日返回全市场两融标的的明细(股票 + 
 """
 import argparse
 import re
+import sqlite3
 import sys
 import time
 from datetime import date, timedelta
@@ -53,6 +55,7 @@ API, FIELDS = "margin_detail", "trade_date,ts_code,rzye,rqye,rzrqye,rzmre"
 PAGE = 4000            # 单次请求的行数(见模块说明)
 MAX_ROWS = 60000       # 一天的行数上限: 接口异常(翻页永远是满页)时不至于无限翻下去
 LOOKBACK_DAYS = 10     # 日增回看的自然日
+MAX_DROP = 0.20        # 当日标的只数比库里的上一行少了这么多以上: 疑似接口只回了部分行, 拒写
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -102,7 +105,8 @@ def fetch_day(d_ymd: str) -> pd.DataFrame:
 
 
 def check_rows(rows, conn=None) -> str:
-    """写库前的自检, 返回拒写原因(None = 通过)。给了 conn 时再比所在交易所当日的两融余额。"""
+    """写库前的自检, 返回拒写原因(None = 通过)。给了 conn 时再比所在交易所当日的两融余额,
+    以及与库里这个板块上一行相比的标的只数(骤降守卫)。"""
     for b, d, rzye, rqye, rzrqye, rzmre, n in rows:
         if b not in BOARDS:
             return f"未知板块 {b!r}"
@@ -116,12 +120,25 @@ def check_rows(rows, conn=None) -> str:
         if n < 1:
             return f"{b} {d}: 标的只数 {n!r}"
     if conn is not None:
-        for b, d, _rzye, _rqye, rzrqye, _rzmre, _n in rows:
+        for b, d, _rzye, _rqye, rzrqye, _rzmre, n in rows:
             row = conn.execute(f"SELECT {EXCHANGE[b]} FROM margin_daily WHERE date=?", (d,)).fetchone()
             if row and row[0] and rzrqye > row[0] * 1.05:
                 return (f"{b} {d}: 板块两融余额 {rzrqye / 1e8:.0f} 亿超过所在交易所当日的 "
                         f"{row[0] / 1e8:.0f} 亿(margin_daily)")
+            prev = _prev_row(conn, b, d)
+            if prev and prev[1] and n < prev[1] * (1.0 - MAX_DROP):
+                return (f"{b} {d}: 标的只数 {n} 比上一个交易日({prev[0]})的 {prev[1]} 少了 "
+                        f"{(1 - n / prev[1]) * 100:.0f}%(超过 {MAX_DROP:.0%}) — 疑似接口只回了这一天的部分行")
     return None
+
+
+def _prev_row(conn, board, d_iso):
+    """库里 board 在 d 之前最近的那个交易日的 (日期, 标的只数); 表还没建 / 没有更早的行 → None"""
+    try:
+        return conn.execute(f"SELECT date, n FROM {TABLE} WHERE board=? AND date<? "
+                            "ORDER BY date DESC LIMIT 1", (board, d_iso)).fetchone()
+    except sqlite3.OperationalError:
+        return None
 
 
 def todo_days(conn, start_ymd, end_ymd=None, cfg=None) -> list:

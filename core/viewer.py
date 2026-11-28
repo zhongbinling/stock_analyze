@@ -205,6 +205,9 @@ def _read_events(level_min=None) -> list:
 # ---- MI-3: 情绪图多指数 — 三个指数页签的载荷 ----
 MI3_DETAIL_YEARS = 3            # 指数页签的悬停明细(原始值 / 分量分)只带最近这些年, 控制单文件体积
 _BOARD_MARGIN = {"SH": "sse_rzrqye", "KCB": "sse_rzrqye", "SZ": "szse_rzrqye", "CYB": "szse_rzrqye"}
+# 板块两融的标的名单变化标注(MI-4): 余额的超额变化至少这么多个百分点才算看得出台阶。图上文字朝哪边、放第几行
+# 由页面脚本按各线的实际像素位置排(fitBmMarks), 载荷里只带哪一天、只数从多少变到多少
+_BM_MARK_MIN_PCT = 5.0
 _MVAL_TAB_KEYS = ("alla_pe", "alla_pb", "pe300")     # 指数页签用得到的估值: 右侧"市场环境"表 + 全A分位副图
 # 指数页签右侧明细表的分量名: 结构 / 量能两组的口径与上证不同, 换成指数口径的说法; 短一些, 表格才放得下
 # (口径写在表头上方)。其余几个量价分量与上证同名, 沿用 metrics.LABELS
@@ -248,6 +251,40 @@ def _aligned(m, dates, nd=2):
     return [_r(m.get(d), nd) for d in dates]
 
 
+def _bm_marks(rows, exchange, dates) -> list:
+    """板块两融余额因标的名单变化而跳台阶的日子 → [[日期, 变化前只数, 变化后只数], ...]。
+    rows: [(日期, 余额, 标的只数)]; exchange: {日期: 所在交易所的两融合计}(与余额同单位; 缺了就只看板块自身);
+    dates: 本页签的日期轴 — 不在上面的日子画不出来, 不带进载荷。
+
+    余额只覆盖两融标的, 名单一变(扩容 / 调出)余额就跳一个台阶, 不标的话会被读成情绪变化; 行情造成的涨跌
+    (加杠杆、去杠杆)不标。两者的区别是"超额变化": 板块余额的当日变化减去所在交易所合计的当日变化 —
+    名单没变时两者基本同步, 名单一变就差出一截。判定: 标的只数有变化, 且超额变化 ≥ 5 个百分点。
+    相邻两个交易日连续命中的并成一条(记最后一天; 最后几天里有不在日期轴上的, 记在轴上的最后那一天)。
+    (生产库里按这条规则: 创业板 2013-09-16 / 2017-10-30 / 2019-08-19, 科创板 2020 年上半年 4 处)"""
+    items = [(d, b, int(k)) for d, b, k in sorted(rows) if k and b]
+    marks = []                                      # [变化前只数, [(日期, 变化后只数), ...]]
+    for (d0, b0, n0), (d1, b1, n1) in zip(items, items[1:]):
+        if n1 == n0:
+            continue                                # 名单没变: 涨跌是行情
+        excess = (b1 / b0 - 1.0) * 100.0
+        e0, e1 = exchange.get(d0), exchange.get(d1)
+        if e0 and e1:
+            excess -= (e1 / e0 - 1.0) * 100.0
+        if abs(excess) < _BM_MARK_MIN_PCT:
+            continue                                # 名单变了但余额看不出台阶(新进的标的很小, 或者同日有进有出)
+        if marks and marks[-1][1][-1][0] == d0:
+            marks[-1][1].append((d1, n1))           # 与上一条首尾相接: 并成一条
+        else:
+            marks.append([n0, [(d1, n1)]])
+    on_axis = set(dates)
+    out = []
+    for n_before, run in marks:
+        hit = [(d, n) for d, n in run if d in on_axis]
+        if hit:
+            out.append([hit[-1][0], n_before, hit[-1][1]])
+    return out
+
+
 def _index_aux(cfg, sp: dict, con, dates) -> dict:
     """一个指数页签的副图, 各序列对齐本页签的日期轴 dates(ISO): 本指数 PE·PB、挂钩 ETF 的成交额与净流入、
     板块主力净流入、该交易所的两融余额(沪市 / 深市)、板块两融余额与成分股广度(MI-4)。
@@ -257,6 +294,7 @@ def _index_aux(cfg, sp: dict, con, dates) -> dict:
     board = sp["board"]
     out = {"val": {}, "margin": [], "etf": {}, "etf_flow": [], "mf": [],
            "bmargin": [], "bn": [], "bm_marks": [], "breadth": None}
+    ex_of = {}                                     # {日期: 该交易所的两融合计}(元), 板块两融的标注要用它减掉行情
     try:
         ts = sp.get("ts_code")
         if ts:
@@ -271,6 +309,7 @@ def _index_aux(cfg, sp: dict, con, dates) -> dict:
         col = _BOARD_MARGIN.get(board)
         if col:
             rows = con.execute(f"SELECT date, {col} FROM margin_daily").fetchall()      # 元
+            ex_of = {r[0]: r[1] for r in rows}
             out["margin"] = _aligned({r[0]: (None if r[1] is None else r[1] / 1e8) for r in rows}, dates, 1)
     except Exception as e:  # noqa: BLE001
         print(f"[viewer] 页签 {sp.get('name')} 两融副图跳过: {type(e).__name__}: {e}")
@@ -281,26 +320,8 @@ def _index_aux(cfg, sp: dict, con, dates) -> dict:
             out["bmargin"] = _aligned({r[0]: (None if r[1] is None else r[1] / 1e8) for r in rows}, dates, 1)
             n_of = {r[0]: r[2] for r in rows}
             out["bn"] = [n_of.get(d) for d in dates]            # 当日板块内两融标的只数(悬停用)
-            # 标的扩容的日子 [日期, 扩容前只数, 扩容后只数]: 余额只覆盖两融标的, 名单一扩余额就上一个台阶(图上标出来)。
-            # 判定: 标的只数连续上升的一段里, 累计增加 ≥ 5 只且 ≥ 20%; 一段只标一次, 记这一段的最后一天与最终只数
-            # (实测创业板 4 次: 2013-09-16 / 2014-09-22 / 2019-08-19 / 2022-10-24; 科创板 2019-11-06 是连续两天 41 → 50)
-            items = [(d, k) for d, k in sorted(n_of.items()) if k]     # 没记只数的日子不参与
-            marks, run = [], None                  # run: 正在连续上升的那一段 [扩容前的只数]; None = 当前不在上升段里
-            for i, (d, k) in enumerate(items):
-                prev = items[i - 1][1] if i else None
-                if prev is not None and k > prev:
-                    if run is None:
-                        run = [prev]
-                else:
-                    run = None                     # 不再上升: 这一段结束
-                if run and k >= run[0] + 5 and k >= run[0] * 1.2:
-                    if marks and marks[-1][3] is run:
-                        marks[-1][0], marks[-1][2] = d, k      # 同一段还在涨: 并进上一条
-                    else:
-                        marks.append([d, run[0], k, run])
-            # 早于本页签第一天的扩容画不到这个页签的日期轴上(科创50 页签自 2019-12-31 起, 科创板 2019-11-06
-            # 那次扩容在它之前): 不带进载荷
-            out["bm_marks"] = [m[:3] for m in marks if m[0] >= dates[0]]
+            # 标的名单变化、余额跳台阶的日子(图上标出来), 见 _bm_marks
+            out["bm_marks"] = _bm_marks(rows, ex_of, dates)
     except Exception as e:  # noqa: BLE001
         print(f"[viewer] 页签 {sp.get('name')} 板块两融副图跳过: {type(e).__name__}: {e}")
         out["bmargin"], out["bn"], out["bm_marks"] = [], [], []
@@ -781,7 +802,7 @@ function mkIdxView(t) {                                 // 指数视图: 情绪�
     bmargin: hasBM ? t.aux.bmargin : null,              // 板块两融余额(与 margin 相同; 页面上据此换面板名)
     exMargin: hasBM ? t.aux.margin : null,               // 该交易所的两融余额: 悬停时算板块在交易所里的占比
     bn: hasBM ? (t.aux.bn || null) : null,               // 当日板块内两融标的只数
-    bmMarks: hasBM ? (t.aux.bm_marks || null) : null,    // 标的扩容的日子 [日期, 之前只数, 之后只数](图上标出来)
+    bmMarks: hasBM ? (t.aux.bm_marks || null) : null,    // 标的名单变化、余额跳台阶的日子 [日期, 之前只数, 之后只数](图上标出来)
     breadth: brUp.some(x => x != null) ? breadth : null, // 成分股广度: 上涨占比 / 站上20日线占比(%)
   });
   const shExchange = t.board === '沪市' || t.board === '科创板';       // 科创板在上海
@@ -1283,20 +1304,98 @@ function valSeries(gi, k) {          // k='pe'|'pb' — 上证页签: 4宽基多
   return out;
 }
 function marginSeries(gi) {
-  const s = { name: D.t.margin + '(亿)', type: 'line', xAxisIndex: gi, yAxisIndex: gi,
+  bmGi = gi;
+  // id 带上页签键: 整页重排时 ECharts 按 id 合并序列, 各页签共用一个 id 的话, 上一个页签的标注会留在
+  // 这个页签的两融线上(创业板指 → 深证成指: 交易所口径的那条线不该有标注)
+  const s = { id: 'margin:' + D.key, name: D.t.margin + '(亿)', type: 'line', xAxisIndex: gi, yAxisIndex: gi,
     data: D.margin, showSymbol: false, lineStyle: { width: 1.4, color: '#6250d6' },
     itemStyle: { color: '#6250d6' }, areaStyle: { opacity: 0.08 } };
-  // 板块两融: 标的扩容的日子画一条竖虚线、标出"标的 a→b 只" — 余额只覆盖两融标的, 名单一扩余额就上一个台阶,
-  // 不标的话台阶会被读成情绪变化。文字比线的顶端再低 12px: 放在顶端那一行会紧挨着面板标题的末尾, 读起来像
-  // 标题的一部分(全史缩放下第一处标注离左边很近)
+  // 板块两融: 标的名单变化、余额跳台阶的日子画一条竖虚线、标出"标的 a→b 只" — 余额只覆盖两融标的, 名单一变余额就跳
+  // 一个台阶, 不标的话台阶会被读成情绪变化。文字比线的顶端再低 12px: 放在顶端那一行会紧挨着面板标题的末尾, 读起来像
+  // 标题的一部分。文字朝哪边、放第几行由 fitBmMarks 按像素位置排(整页重排之后与每次缩放之后)
   if (D.bmMarks && D.bmMarks.length)
     s.markLine = { silent: true, symbol: 'none', animation: false,
       lineStyle: { color: '#b9aef0', type: 'dashed', width: 1 },
-      label: { show: true, position: 'insideEndTop', offset: [0, 12], fontSize: 9, color: '#6250d6', rotate: 0 },
-      data: D.bmMarks.map(m => ({ xAxis: m[0], value: m[2],
-        label: { formatter: '标的 ' + m[1] + '→' + m[2] + ' 只' } })) };
+      label: { show: true, position: 'insideEndTop', offset: [0, 12], fontSize: 9, color: '#6250d6', rotate: 0,
+        textBorderColor: '#ffffff', textBorderWidth: 2 },     // 白边: 文字压在相邻的竖虚线上时仍读得清
+      data: D.bmMarks.map(m => bmMarkItem(m, [0, 12])) };
   return [s];
 }
+function bmText(m) { return '标的 ' + m[1] + '→' + m[2] + ' 只'; }
+function bmMarkItem(m, offset) {                // 一条标注: 竖线在 m[0] 这一天, 文字 = bmText(m), 偏移 offset
+  return { xAxis: m[0], value: m[2], label: { formatter: bmText(m), offset } };
+}
+// 标的名单变化的标注怎么摆。这个位置(position: insideEndTop)的标注文字在线的左侧, 右端贴着线:
+// - 线离纵轴太近、左侧放不下时改到右侧 — 否则文字压在纵轴刻度上(科创50 页签全史缩放时, 2020 年初的 3 处标注
+//   离画图区左边只有十几像素);
+// - 同一行上文字区间(两头各留 4px 间距)重叠、或者挨得很近(不足 8px, 读起来会连成一句)的往低一行放
+//   (每行 11px, 最多 4 行); 首选那一侧在这一行上没有位置时, 先看同一行的另一侧, 再往低一行去找。
+// 各线的像素位置随缩放变, 所以整页重排之后、每次缩放之后、窗口大小变了之后都重排。
+const BM_PAD = 4, BM_GAP = 8, BM_ROW_H = 11, BM_ROWS = 4;
+let bmGi = null, bmFitTimer = null;             // 两融面板的横轴序号(这一页没有这个面板时为 null); 已排定、还没执行的那一帧
+function bmLabelWidth(text) {                 // 9px 字号下这条文字的宽度
+  try {                                       // 浏览器里实际量; 没有 canvas 的环境(node 里跑的测试)走估算
+    if (bmLabelWidth.ctx === undefined) {
+      const c = document.createElement('canvas');
+      const ctx = c.getContext ? c.getContext('2d') : null;
+      if (ctx) ctx.font = '9px sans-serif';
+      bmLabelWidth.ctx = ctx || null;
+    }
+    if (bmLabelWidth.ctx) return Math.ceil(bmLabelWidth.ctx.measureText(text).width);
+  } catch (e) {}
+  return 60 + 3 * text.replace(/\D/g, '').length;      // 估算: 汉字与箭头约 9px、数字约 3px
+}
+function fitBmMarks(ev) {                      // ev: 缩放事件(带着窗口的起止); 整页重排之后、窗口大小变了之后不带
+  const marks = D.bmMarks;
+  if (!marks || !marks.length || bmGi == null) return;
+  let z = ev && ((ev.batch && ev.batch[0]) || ev);
+  if (!z || z.start == null) {
+    try { z = chart.getOption().dataZoom[0]; } catch (e) { return; }     // getOption 很重: 只在不带事件的时候读一次
+  }
+  try {
+    const n = D.n;
+    const lo = z.start != null ? Math.max(0, Math.floor(z.start / 100 * n + 1e-6)) : 0;      // 同 zoomDates 的换算
+    const hi = z.end != null ? Math.min(n - 1, Math.ceil(z.end / 100 * n - 1e-6) - 1) : n - 1;
+    const px = i => chart.convertToPixel({ xAxisIndex: bmGi }, D.dates[i]);
+    const band = hi > lo ? (px(hi) - px(lo)) / (hi - lo) : 0;
+    const left = px(lo) - band / 2, right = px(hi) + band / 2;       // 画图区的左右边界(纵轴刻度在 left 的左边)
+    const rows = [];                                                // 各行上已经放好的文字区间
+    const data = marks.map(m => {
+      const i = D.dates.indexOf(m[0]);
+      if (i < 0) return bmMarkItem(m, [0, 12]);
+      const x = px(i), w = bmLabelWidth(bmText(m)) + BM_PAD;
+      if (x < left - 1 || x > right + 1) return bmMarkItem(m, [0, 12]);   // 不在可见窗口里: 画不出来, 不占位
+      const fitsL = x - w >= left, fitsR = x + w <= right;
+      let sides;
+      if (fitsL && fitsR) sides = [-1, 1];                        // 两边都放得下: 左侧优先(默认的样子)
+      else if (fitsL) sides = [-1];                              // 只有一侧放得下: 不去挤另一侧(会压到刻度 / 出界)
+      else if (fitsR) sides = [1];
+      else sides = x - left >= right - x ? [-1, 1] : [1, -1];    // 两边都放不下: 哪边空得多放哪边
+      let pick = null;
+      for (let row = 0; row < BM_ROWS && !pick; row++)             // 行数少的优先; 同一行里首选的那一侧优先
+        for (const side of sides) {
+          const span = side < 0 ? [x - w, x] : [x, x + w];
+          if (!(rows[row] || []).some(r => r[0] - BM_GAP < span[1] && span[0] < r[1] + BM_GAP)) {
+            pick = { side, row, span };
+            break;
+          }
+        }
+      if (!pick) {                                                 // 怎么放都挤: 首选那一侧的第 0 行
+        const side = sides[0];
+        pick = { side, row: 0, span: side < 0 ? [x - w, x] : [x, x + w] };
+      }
+      (rows[pick.row] = rows[pick.row] || []).push(pick.span);
+      return bmMarkItem(m, [pick.side < 0 ? 0 : w, 12 + pick.row * BM_ROW_H]);   // 左侧: 偏移 0; 右侧: 把文字的右端挪到线的右边
+    });
+    chart.setOption({ series: [{ id: 'margin:' + D.key, markLine: { data } }] });
+  } catch (e) { /* 排不了版就让标注留在默认位置上 — 不能让一处标注把后面的重绘带倒 */ }
+}
+function scheduleBmFit(ev) {
+  if (typeof requestAnimationFrame !== 'function') return fitBmMarks(ev);    // 滚轮缩放一秒触发几十次: 每一帧最多排一次
+  if (bmFitTimer) return;
+  bmFitTimer = requestAnimationFrame(() => { bmFitTimer = null; fitBmMarks(ev); });
+}
+chart.on('datazoom', scheduleBmFit);
 // C1: ETF净流入/流出柱(红=流入/绿=流出, 8只ETF日净申购×收盘价)
 function etfFlowSeries(gi) {
   // 共享D.dates全史轴(与其他子图dataZoom联动) — 份额已回补2006起全史;
@@ -1434,6 +1533,7 @@ function renderAux() {
     dataZoom: baseOption.dataZoom.map(z => Object.assign({}, z)),
   });
   let top = 466;
+  bmGi = null;                                  // 两融面板在下面重新生成时再记(MI-4 的标注排版靠它)
   vis.forEach((p, pi) => {
     const gi = 5 + pi;
     opt.grid.push({ top, height: p.h, left: '3%', width: '95%', containLabel: true, right: 20 });
@@ -1472,6 +1572,7 @@ function renderAux() {
   // graphic 也在替换列表里: 各页签的起始日标注不同, 合并的话旧页签的文字会留下
   chart.setOption(opt, { replaceMerge: ['grid', 'xAxis', 'yAxis', 'series', 'title', 'dataZoom', 'graphic'] });
   if (zs) chart.dispatchAction({ type: 'dataZoom', start: zs.s, end: zs.e });
+  fitBmMarks();                              // 标的名单变化的标注: 按新画的图重排文字(上面没有恢复缩放窗口时不会触发 datazoom)
 }
 function initAuxCtl() {
   const st = auxState();
@@ -1638,7 +1739,7 @@ chart.on("updateAxisPointer", (e) => {
   if (i === undefined || i === curIdx) return;
   curIdx = i; render(i);
 });
-window.addEventListener("resize", () => chart.resize());
+window.addEventListener("resize", () => { chart.resize(); fitBmMarks(); });
 
 // S2.2-A: 快捷缩放
 function setZoom(days) {

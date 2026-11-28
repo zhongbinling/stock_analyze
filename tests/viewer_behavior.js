@@ -136,12 +136,18 @@ const chart = {
   opt: null, calls: 0, acts: [], _h: {},
   setOption(o, opts) {
     if (opts && opts.replaceMerge) this.opt = o;                       // 整页重排: 传进来的就是完整配置
-    else if (this.opt && o.series) {                                    // 按 id 增量(事件标记)
+    else if (this.opt && o.series) {                                    // 按 id 增量(事件标记 / 标注重排)
       this.opt = Object.assign({}, this.opt);
       this.opt.series = this.opt.series.map(s => {
         const r = o.series.find(x => x.id && x.id === s.id);
-        return r ? Object.assign({}, s, r) : s;
+        if (!r) return s;
+        // 真实 ECharts 是按选项合并: markLine 里只给 data 时, 原有的 lineStyle / label 还在
+        const m = Object.assign({}, r);
+        if (r.markLine && s.markLine) m.markLine = Object.assign({}, s.markLine, r.markLine);
+        return Object.assign({}, s, m);
       });
+      for (const r of o.series)                                  // 真实 ECharts: 图里没有这个 id 的序列时会新建一个
+        if (r.id && !this.opt.series.some(s => s.id === r.id)) this.opt.series.push(Object.assign({}, r));
     } else this.opt = Object.assign({}, this.opt, o);
     this.calls++;
   },
@@ -150,8 +156,16 @@ const chart = {
   on(ev, fn) { (this._h[ev] = this._h[ev] || []).push(fn); },
   dispatchAction(a) {
     this.acts.push(a);
-    if (a.type === 'dataZoom' && a.start != null && this.opt)
+    if (a.type === 'dataZoom' && a.start != null && this.opt) {
       for (const z of this.opt.dataZoom) { z.start = a.start; z.end = a.end; }
+      (this._h.datazoom || []).forEach(f => f());                    // 真实 ECharts 会派发 datazoom 事件
+    }
+  },
+  convertToPixel(finder, value) {                 // 类目轴上的像素位置(线性的): 画图区横向 100 ~ 1100
+    const dates = this.opt.xAxis[finder.xAxisIndex].data, n = dates.length;
+    const z = this.opt.dataZoom[0];
+    const lo = Math.max(0, Math.floor(z.start / 100 * n + 1e-6)), hi = Math.min(n - 1, Math.ceil(z.end / 100 * n - 1e-6) - 1);
+    return 100 + (dates.indexOf(value) - lo + 0.5) / (hi - lo + 1) * 1000;
   },
   hover(i) { (this._h.updateAxisPointer || []).forEach(f => f({axesInfo: [{axisDim: 'x', value: i}]})); },
 };
@@ -757,7 +771,7 @@ function mi4Tabs() {                                    // 创业板指有板块
   B.aux.margin = B.dates.map(() => 10243);
   B.aux.bmargin = [null, null, 4339.5, 4311.9, 4229.0];
   B.aux.bn = [null, null, 975, 975, 975];
-  B.aux.bm_marks = [['2026-10-22', 500, 975]];          // 标的扩容: [日期, 之前只数, 之后只数]
+  B.aux.bm_marks = [['2026-10-22', 500, 975]];          // 标的名单变化的日子: [日期, 之前只数, 之后只数]
   B.aux.breadth = {up: [null, null, 38.0, 55.0, 62.0], ma20: [null, null, 41.0, 48.0, 51.0],
                    n: [null, null, 100, 100, 100]};
   C.aux.margin = C.dates.map(() => 11197.3);
@@ -780,12 +794,15 @@ test('板块两融余额: 创业板指 / 科创50 有板块级数据时, 两融�
   assert.equal(panelTitles().some(t => t.includes('深市两融')), false);   // 交易所口径的线不再单独画(不做双轴)
   assert.deepEqual(R.G('D.exMargin'), [10243, 10243, 10243, 10243, 10243]);
   assert.deepEqual(R.G('D.bn'), [null, null, 975, 975, 975]);
-  // 标的扩容的日子: 竖虚线 + "标的 500→975 只" — 余额只覆盖两融标的, 名单一扩余额就上一个台阶。
-  // 文字比线的顶端低 12px: 放在顶端那一行会紧挨着面板标题的末尾, 读起来像标题的一部分
-  assert.deepEqual(line.markLine.data, [{ xAxis: '2026-10-22', value: 975, label: { formatter: '标的 500→975 只' } }]);
+  // 标的名单变化、余额跳台阶的日子: 竖虚线 + "标的 500→975 只" — 余额只覆盖两融标的, 名单一变余额就跳一个台阶。
+  // 文字比线的顶端低 12px: 放在顶端那一行会紧挨着面板标题的末尾, 读起来像标题的一部分。
+  // 线在画图区中间: 文字在线的左侧, 右端贴着线
+  assert.equal(line.id, 'margin:B');                               // fitBmMarks 按这个 id 找到这条线重排标注(id 带页签键)
+  assert.deepEqual(line.markLine.data, [{ xAxis: '2026-10-22', value: 975, label: { formatter: '标的 500→975 只', offset: [0, 12] } }]);
   assert.equal(line.markLine.lineStyle.type, 'dashed');
   assert.equal(line.markLine.label.position, 'insideEndTop');
   assert.deepEqual(line.markLine.label.offset, [0, 12]);
+  assert.equal(line.markLine.label.textBorderWidth, 2);            // 文字带白边: 压在相邻的竖虚线上时仍读得清
   tabBtn('C').onclick();
   assert.equal(R.G('D.t.margin'), '科创板两融余额');
   assert.equal($id('lbMargin').textContent, '科创板两融余额');
@@ -799,6 +816,65 @@ test('板块两融余额: 创业板指 / 科创50 有板块级数据时, 两融�
   assert.equal(R.G('D.bn'), null);
   assert.equal(R.G('D.exMargin'), null);
   assert.equal(R.G('D.bmMarks'), null);
+});
+
+test('标的名单变化的标注: 文字默认在线的左侧; 线离纵轴太近时改到右侧; 同一行文字重叠或挨得很近的低一行(最多 4 行), 首选那一侧各行都挤就换另一侧; 每次缩放之后重排', () => {
+  const tabs = mi4Tabs();
+  const B = tabs[1];                                            // 创业板指: 200 个交易日(画图区横向 100 ~ 1100, 一天 5px)
+  B.n = 200; B.dates = Array.from({length: 200}, (_, i) => 'D' + String(i).padStart(5, '0'));
+  B.aux.bmargin = [4339.5]; B.aux.bn = [];
+  const layout = () => chart.opt.series.find(s => s.name === '创业板两融余额(亿)').markLine.data
+    .map(d => [d.xAxis, d.label.formatter, d.label.offset]);
+  B.aux.bm_marks = [['D00003', 6, 32], ['D00060', 54, 53], ['D00064', 53, 194], ['D00150', 583, 726], ['D00199', 73, 74]];
+  const R = run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.equal(R.G("bmLabelWidth('标的 126→128 只')"), 78);       // 没有 canvas 可量的环境: 按字数估(汉字与箭头约 9px、数字约 3px)
+  assert.deepEqual(layout(), [
+    ['D00003', '标的 6→32 只', [73, 12]],        // 线在 x = 117.5, 文字宽 69 + 间距 4 = 73: 左侧放不下(会压到纵轴刻度上) → 右端挪到线的右边
+    ['D00060', '标的 54→53 只', [0, 12]],        // 左侧放得下: 右端贴着线
+    ['D00064', '标的 53→194 只', [79, 12]],      // 左侧与上一条在第 0 行上重叠; 右侧在第 0 行有空 → 放右侧(行数少的优先)
+    ['D00150', '标的 583→726 只', [0, 12]],      // 离得远: 左侧, 第 0 行
+    ['D00199', '标的 73→74 只', [0, 12]]]);      // 贴着窗口右缘: 右侧放不下, 只能放左侧
+  chart.dispatchAction({type: 'dataZoom', start: 0, end: 20});    // 缩到前 40 天(一天 25px): 缩放之后按新的像素位置重排
+  assert.deepEqual(layout(), [
+    ['D00003', '标的 6→32 只', [0, 12]],         // 线挪到 x = 187.5: 左侧放得下了
+    ['D00060', '标的 54→53 只', [0, 12]],        // 不在窗口里的那几条画不出来: 回到默认的位置, 也不占位
+    ['D00064', '标的 53→194 只', [0, 12]], ['D00150', '标的 583→726 只', [0, 12]], ['D00199', '标的 73→74 只', [0, 12]]]);
+  B.aux.bm_marks = [['D00097', 6, 32], ['D00101', 73, 74], ['D00150', 583, 726], ['D00199', 126, 128]];
+  run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.deepEqual(layout(), [['D00097', '标的 6→32 只', [0, 12]],
+                              ['D00101', '标的 73→74 只', [76, 12]],         // 与上一条在同一行上重叠: 右侧有空 → 右侧
+                              ['D00150', '标的 583→726 只', [0, 12]], ['D00199', '标的 126→128 只', [0, 12]]]);
+  chart.dispatchAction({type: 'dataZoom', start: 50, end: 100});  // 只看后 100 天(一天 10px)
+  assert.deepEqual(layout(), [['D00097', '标的 6→32 只', [0, 12]],            // 这条滑到窗口外了: 画不出来, 不占位
+                              ['D00101', '标的 73→74 只', [76, 12]],         // 线在 x = 115, 左侧放不下 → 右侧、第 0 行(不算窗口外那条, 第 0 行是空的)
+                              ['D00150', '标的 583→726 只', [0, 12]], ['D00199', '标的 126→128 只', [0, 12]]]);
+  B.aux.bm_marks = [['D00003', 6, 32], ['D00005', 34, 53], ['D00007', 55, 89], ['D00020', 126, 128]];
+  run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.deepEqual(layout(), [
+    ['D00003', '标的 6→32 只', [73, 12]],        // 右侧, 第 0 行
+    ['D00005', '标的 34→53 只', [76, 23]],       // 右侧放得下、左侧放不下: 只能在右侧 → 第 1 行
+    ['D00007', '标的 55→89 只', [76, 34]],       // 第 2 行
+    ['D00020', '标的 126→128 只', [82, 12]]]);   // 左侧放得下(首选)但三行都挤, 右侧第 0 行有空 → 换到右侧
+  B.aux.bm_marks = [['D00003', 6, 32], ['D00005', 34, 53], ['D00007', 55, 89], ['D00009', 73, 74], ['D00011', 126, 128]];
+  run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.deepEqual(layout().slice(3), [['D00009', '标的 73→74 只', [76, 45]],      // 左侧放不下, 右侧第 0 ~ 2 行都被占了 → 第 3 行(最多 4 行)
+                                       ['D00011', '标的 126→128 只', [82, 12]]]);   // 4 行都挤、左侧又放不下: 怎么放都重叠, 回到第 0 行
+  B.aux.bm_marks = [['D00060', 54, 53], ['D00077', 126, 128]];
+  run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.deepEqual(layout(), [['D00060', '标的 54→53 只', [0, 12]],               // 左侧: 占 [326.5, 402.5]
+                              ['D00077', '标的 126→128 只', [82, 12]]]);          // 左侧(首选)占 [405.5, 487.5]: 与上一条只隔 3px, 读起来会连成一句 → 同一行换到右侧
+  B.aux.bm_marks = [['D00197', 6, 32], ['D00199', 73, 74]];
+  run({}, Object.assign(mkSh(), {tabs}));
+  tabBtn('B').onclick();
+  assert.deepEqual(layout(), [['D00197', '标的 6→32 只', [0, 12]],               // 贴着窗口右缘的两条: 右侧都放不下(会出界), 只能放左侧
+                              ['D00199', '标的 73→74 只', [0, 23]]]);            // 第 0 行被占了 → 低一行; 不能为了留在第 0 行挪到右侧去
+  $id('ckMargin').checked = false; $id('ckMargin').fire('change');           // 关掉两融面板: 这条序列不在图里了
+  assert.equal(chart.opt.series.some(s => s.id === 'margin:B'), false);       // 标注排版不能把它(或一条只有标注的序列)又塞回图里
 });
 
 test('没有板块级数据时(还没回补 / MI-4 之前的载荷): 两融副图照旧是交易所口径; 板块数据全是空值也按没有处理', () => {
