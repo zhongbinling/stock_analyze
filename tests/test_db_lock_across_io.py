@@ -241,6 +241,41 @@ def test_sectors_refresh_fundflow_em_path_does_not_hold_the_write_lock_across_ap
     assert _count(path, "SELECT COUNT(*) FROM sector_fundflow") == 3
 
 
+def test_sectors_refresh_fundflow_keeps_going_when_one_sector_fails_to_write(tmp_path, monkeypatch):
+    """某个板块的资金流数据缺列(写库时报错): 记为失败、其余板块照常写入 — 与改成"接口全部调完再写"之前
+    逐板块容错的语义一致(第四轮评审复核指出: 改完之后写库这一步一度挪到了 try 的外面, 一个板块出错会中断
+    整个板块步骤, 连后面的重映射 / 当日聚合都不跑)"""
+    import sectors as SE
+    path = tmp_path / "sentiment.db"
+    con = sqlite3.connect(str(path))
+    con.executescript(DB.SCHEMA)
+    con.executemany("INSERT INTO sectors(code,name,kind,enabled) VALUES(?,?,'industry',1)",
+                    [("BK0001", "一"), ("BK0002", "二"), ("BK0003", "三")])
+    con.commit()
+
+    def fake_flow(code):
+        cols = {"date": ["2026-11-27"], "large_net": [2.0], "super_net": [3.0]}
+        if code != "BK0002":
+            cols["main_net"] = [1.0]                              # BK0002 的数据缺一列
+        return pd.DataFrame(cols)
+    monkeypatch.setattr(SE.em_api, "sector_fundflow", fake_flow)
+    monkeypatch.setattr(SE.time, "sleep", lambda s: None)
+    monkeypatch.setitem(sys.modules, "fetch_dc", types.SimpleNamespace(refresh_fflow_dc=lambda conn: False))
+    SE.refresh_fundflow(con)
+    con.close()
+    assert _count(path, "SELECT COUNT(*) FROM sector_fundflow") == 2           # 另外两个板块照常写入
+    assert _count(path, "SELECT COUNT(*) FROM sector_fundflow WHERE code='BK0002'") == 0
+
+
+def test_news_db_connection_waits_for_the_lock_like_the_other_dbs(tmp_path):
+    """新闻 / 宏观库的连接等锁 30 秒(原先 sqlite3 默认的 5 秒): 第四轮评审复核指出的测试缺口"""
+    import analyze_news as AN
+    con = AN._connect(tmp_path / "macro.db")
+    try:
+        assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    finally:
+        con.close()
+
 def test_backfill_tushare_does_not_hold_the_write_lock_across_api_calls(dbs, monkeypatch):
     """tushare 涨停结构的历史回补(--ts-backfill, 手动): 原先每 30 天才提交一次, 期间逐日调接口"""
     import fetch_daily as FD
@@ -350,9 +385,12 @@ def test_db_connect_and_raw_connect_wait_out_a_long_lock_holder(tmp_path, monkey
 # 接口调用怎么认: tushare_api / em_api 两个客户端模块的取数函数(名字对得上就算; 模块别名按文件里的 import 认,
 # 含 T.pro.daily 这种属性链和 from tushare_api import call), 以及 requests / urlopen; 调到一个"内部会调接口"
 # 的辅助函数也算。写库怎么认: execute / executemany 的 SQL 以 INSERT / UPDATE / DELETE / REPLACE 开头
-# (字面量、拼接、f-string、.format()、本函数的局部变量、本模块或 import 进来的常量都认), 或者调到一个
-# "写了不提交"的辅助函数(按函数定义逐个分析得出, 不看函数名)。
-# 启发式: 漏认的代价只是这道检查对新写法不响, 行为用例(①)管着已知的几处。
+# (字面量、拼接、f-string、.format() / % 拼接、本函数的局部变量、本模块或 import 进来的常量都认), 或者调到一个
+# "写了不提交"的辅助函数(按函数定义逐个分析得出, 不看函数名; 写了之后提前 return / raise 也算留着)。
+# 类的方法、嵌套函数各自是一个代码单元, 都扫。
+# 启发式, 已知的盲区(现有代码里没有这些写法): 接口函数被起了别名(c = T.call)、SQL 从参数传进一个通用的执行函数、
+# with con: 退出时自动提交、self.方法() 之间的调用解析不到、常量定义在这批文件之外的模块里。漏认的代价只是这道
+# 检查对新写法不响, 行为用例(①)管着已知的几处。
 _TS = ("call", "pull_frames", "trade_cal", "index_daily", "limit_list_d", "margin")
 _EM = ("index_kline", "sector_list", "sector_kline", "sector_fundflow", "ths_pool_stats", "topic_pool", "em_pool_stats")
 _NET_MODULES = {"tushare_api": _TS, "em_api": _EM}
@@ -370,6 +408,8 @@ def _text_of(node, resolve=None):
         return None if a is None or b is None else a + b
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format" and node.args:
         return _text_of(node.func.value, resolve)                # "INSERT INTO {} …".format("t"): 看被 format 的那个串
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _text_of(node.left, resolve)                  # "INSERT INTO %s …" % "t"
     if isinstance(node, ast.IfExp):                              # "INSERT …" if x else "SELECT …": 有写的那一支算
         a, b = _text_of(node.body, resolve), _text_of(node.orelse, resolve)
         return a if _is_dml_text(a) else (b if _is_dml_text(b) else a)
@@ -381,18 +421,33 @@ def _is_dml_text(text) -> bool:
 
 
 class _Module:
-    """一个 .py 文件: 函数定义、模块级的字符串常量、它怎么 import 别的模块"""
+    """一个 .py 文件: 顶层函数(辅助函数按名字解析到它们)、要扫的代码单元(顶层函数 + 类的方法 + 嵌套函数)、
+    模块级的字符串常量、它怎么 import 别的模块"""
 
     def __init__(self, path: Path, stems: dict):
         self.path, self.key = path, f"{path.parent.name}/{path.stem}"
-        self.funcs, self.consts, self.mod_alias, self.from_import = {}, {}, {}, {}
+        self.funcs, self.units, self.consts = {}, {}, {}
+        self.mod_alias, self.from_import = {}, {}
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             return
-        for node in tree.body:                                    # 顶层: 函数与常量
+
+        def collect(fn, prefix):                                  # 嵌套函数记成 "外层.内层", 方法记成 "类.方法"
+            self.units[prefix + fn.name] = fn
+            if not prefix:
+                self.funcs[fn.name] = fn
+            for sub in ast.iter_child_nodes(fn):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    collect(sub, prefix + fn.name + ".")
+
+        for node in tree.body:                                    # 顶层: 函数、类、常量
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self.funcs[node.name] = node
+                collect(node, "")
+            elif isinstance(node, ast.ClassDef):
+                for sub in node.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        collect(sub, node.name + ".")
             elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 self.consts[node.targets[0].id] = _text_of(node.value)
         for node in ast.walk(tree):                              # 整个文件: import(很多模块在函数里面才 import)
@@ -415,21 +470,21 @@ class _Module:
 class _Scan:
     def __init__(self, modules):
         self.mods = {m.key: m for m in modules}
-        self.helpers = {}            # (模块, 函数) → (调用它之后写事务可能还开着, 它内部会调接口)
-        self.hits = []               # (模块, 行号, 函数名, 调用)
-        self._locals = {}
+        self.helpers = {}            # (模块, 代码单元) → (调用它之后写事务可能还开着, 它内部会调接口)
+        self.hits = []               # (模块, 行号, 代码单元名, 调用)
+        self._locals, self._exits = {}, []
 
     def resolve(self, mod, fn):
         """→ 函数(node): 这个名字(局部变量 / 模块常量 / import 进来的常量 / 某模块的常量)开头的文字"""
-        if (mod.key, fn.name) not in self._locals:
+        if id(fn) not in self._locals:
             out = {}
             for n in ast.walk(fn):
                 if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
                     text = _text_of(n.value)
                     if text is not None:
                         out[n.targets[0].id] = text
-            self._locals[(mod.key, fn.name)] = out
-        loc = self._locals[(mod.key, fn.name)]
+            self._locals[id(fn)] = out
+        loc = self._locals[id(fn)]
 
         def resolve(node):
             if isinstance(node, ast.Name):
@@ -444,11 +499,15 @@ class _Scan:
             return self.mods[src].consts.get(name) if src in self.mods else None
         return resolve
 
-    def callee(self, mod, call):
-        """这个调用落在哪个 (模块, 函数) 上; 认不出来返回 None"""
+    def callee(self, mod, unit, call):
+        """这个调用落在哪个 (模块, 代码单元) 上; 认不出来返回 None"""
         f = call.func
         if isinstance(f, ast.Name):
-            return (mod.key, f.id) if f.id in mod.funcs else mod.from_import.get(f.id)
+            if f.id in mod.funcs:
+                return (mod.key, f.id)
+            if unit + "." + f.id in mod.units:                   # 外层函数里定义的闭包
+                return (mod.key, unit + "." + f.id)
+            return mod.from_import.get(f.id)
         if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
             src = mod.mod_alias.get(f.value.id)
             if src in self.mods and f.attr in self.mods[src].funcs:
@@ -485,6 +544,11 @@ class _Scan:
 
     def _walk(self, handle, stmts, is_open):
         for st in stmts:
+            if isinstance(st, (ast.Return, ast.Raise)):            # 先看 return / raise 的表达式里的调用, 再记出口
+                for node in (getattr(st, "value", None), getattr(st, "exc", None), getattr(st, "cause", None)):
+                    is_open = self._calls(handle, node, is_open) if node is not None else is_open
+                self._exits.append(("return" if isinstance(st, ast.Return) else "raise", is_open))
+                continue
             if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
                 end = self._walk(handle, st.body, is_open)
                 if end or is_open:                                 # 第二遍: 带着上一轮留下的未提交写
@@ -498,34 +562,56 @@ class _Scan:
                 b = self._walk(handle, st.orelse, is_open) if st.orelse else is_open
                 is_open = a or b
                 continue
-            if isinstance(st, (ast.With, ast.AsyncWith, ast.Try)):
-                a = self._walk(handle, st.body, is_open)
-                h = False
-                for hd in getattr(st, "handlers", None) or []:     # 每个 except 分支都要走到(不能用 any() 短路);
-                    h = self._walk(handle, hd.body, is_open or a) or h    # 异常可能出在写之后: 带着 try 里的状态进分支
-                o = self._walk(handle, st.orelse, a) if getattr(st, "orelse", None) else a
-                if getattr(st, "finalbody", None):
-                    is_open = self._walk(handle, st.finalbody, a or h or o)
-                else:
-                    is_open = o or h
+            if isinstance(st, ast.Try):
+                is_open = self._try(handle, st, is_open)
                 continue
-            for call in sorted((n for n in ast.walk(st) if isinstance(n, ast.Call)),
-                               key=lambda n: (n.lineno, n.col_offset)):
-                is_open = handle(is_open, call)
+            if isinstance(st, (ast.With, ast.AsyncWith)):
+                is_open = self._walk(handle, st.body, is_open)
+                continue
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue                                           # 嵌套的函数 / 类各自是一个代码单元
+            is_open = self._calls(handle, st, is_open)
         return is_open
 
-    def _function(self, mod, fn, record):
-        """→ (调用完这个函数写事务可能还开着, 函数里出现过写, 函数里出现过接口调用)"""
+    def _calls(self, handle, node, is_open):
+        """按源码顺序处理 node 里的全部调用"""
+        for call in sorted((n for n in ast.walk(node) if isinstance(n, ast.Call)),
+                           key=lambda n: (n.lineno, n.col_offset)):
+            is_open = handle(is_open, call)
+        return is_open
+
+    def _try(self, handle, st, is_open):
+        """try / except / else / finally: 每个 except 分支都要走到(不能用 any() 短路), 并且带着 try 里的状态进分支
+        (异常可能出在写之后)。try 里 raise 出来的退出: 有 except 的算被接住(分支里再 raise 的那一次才算出口),
+        没 except 的走完 finally 再算; try 里 return 的退出同样先走完 finally(finally 里可能提交)"""
+        outer, self._exits = self._exits, []                       # 先截住 try 体 / else 里的退出
+        a = self._walk(handle, st.body, is_open)
+        o = self._walk(handle, st.orelse, a) if st.orelse else a
+        body_exits, self._exits = self._exits, []
+        h = False
+        for hd in st.handlers:
+            h = self._walk(handle, hd.body, is_open or a) or h
+        handler_exits, self._exits = self._exits, outer
+        for kind, state in body_exits:
+            if kind == "raise" and st.handlers:
+                continue
+            self._exits.append((kind, self._walk(handle, st.finalbody, state) if st.finalbody else state))
+        for kind, state in handler_exits:
+            self._exits.append((kind, self._walk(handle, st.finalbody, state) if st.finalbody else state))
+        return self._walk(handle, st.finalbody, o or h) if st.finalbody else (o or h)
+
+    def _unit(self, mod, name, fn, record):
+        """→ (调用完这个代码单元写事务可能还开着, 里面出现过写, 里面出现过接口调用)"""
         resolve = self.resolve(mod, fn)
         seen = {"write": False, "net": False}
 
         def handle(is_open, call):
-            helper = self.helpers.get(self.callee(mod, call))
+            helper = self.helpers.get(self.callee(mod, name, call))
             net = self._is_net(mod, call) or bool(helper and helper[1])
             write = self._is_dml(resolve, call) or bool(helper and helper[0])
             seen["write"], seen["net"] = seen["write"] or write, seen["net"] or net
             if record is not None and is_open and net:
-                record.append((mod.key, call.lineno, fn.name, ast.unparse(call.func)))
+                record.append((mod.key, call.lineno, name, ast.unparse(call.func)))
             if write:
                 return True
             f = call.func
@@ -533,22 +619,23 @@ class _Scan:
                 return False
             return is_open
 
-        ends_open = self._walk(handle, fn.body, False)
-        return ends_open, seen["write"], seen["net"]
+        self._exits = []
+        end = self._walk(handle, fn.body, False)
+        return (end or any(state for _kind, state in self._exits)), seen["write"], seen["net"]   # 走到末尾, 或从某个出口退出
 
     def run(self):
         """辅助函数的属性要迭代着算(它调到的辅助函数可能自己又调接口 / 留着没提交的写), 三轮够用"""
         for _ in range(3):
             helpers = {}
             for mod in self.mods.values():
-                for name, fn in mod.funcs.items():
-                    ends_open, wrote, net = self._function(mod, fn, None)
+                for name, fn in mod.units.items():
+                    ends_open, wrote, net = self._unit(mod, name, fn, None)
                     helpers[(mod.key, name)] = (ends_open and wrote, net)
             self.helpers = helpers
         self.hits = []
         for mod in self.mods.values():
-            for fn in mod.funcs.values():
-                self._function(mod, fn, self.hits)
+            for name, fn in mod.units.items():
+                self._unit(mod, name, fn, self.hits)
 
 
 def network_calls_with_uncommitted_write(paths) -> list:
@@ -601,6 +688,17 @@ def test_the_scan_itself_catches_the_pattern(tmp_path):
          " r = requests.Session().get(u)\n con.commit()", ["requests.Session().get"]),
         (api + "def f(con):\n try:\n  con.execute(\"INSERT INTO t VALUES(1)\")\n  x = 1 / 0\n"
          " except ZeroDivisionError:\n  pass\n except ValueError:\n  u = T.call('a', '')\n con.commit()", ["T.call"]),
+        # 辅助函数写了之后提前 return(没提交)
+        (api + "def w(con, flag):\n if flag:\n  con.execute(\"INSERT INTO t VALUES(1)\")\n  return\n con.commit()\n"
+         "def main(con):\n w(con, True)\n df = T.call('a', '')", ["T.call"]),
+        # 类的方法、外层函数里定义的闭包: 各自是一个代码单元
+        (api + "class A:\n def run(self, con):\n  con.execute(\"INSERT INTO t VALUES(1)\")\n"
+         "  df = T.call('a', '')\n con.commit()", ["T.call"]),
+        (api + "def outer(con):\n con.execute(\"INSERT INTO t VALUES(1)\")\n def job():\n  return T.call('a', '')\n"
+         " job()\n con.commit()", ["job"]),
+        # % 拼接的 SQL
+        (api + "def f(con):\n con.execute(\"INSERT INTO %s VALUES(1)\" % \"t\")\n df = T.call('a', '')\n con.commit()",
+         ["T.call"]),
     ]
     for i, (src, want) in enumerate(bad):
         assert scan(src) == want, (i, src, scan(src))
@@ -617,6 +715,18 @@ def test_the_scan_itself_catches_the_pattern(tmp_path):
         (api + "def f(con, flag):\n if flag:\n  con.execute(\"INSERT INTO t VALUES(1)\")\n"
          " else:\n  df = T.call('a', '')", []),
         ("import tushare_api as TS\ndef f(con):\n sql = \"SELECT 1\"\n con.execute(sql)\n df = TS.call('a', '')", []),
+        # 守卫写入: 校验不过在写之前 raise; 写完核对不过 → except 里回滚再 raise。都不算留着写事务
+        (api + "def w(con, rows):\n if not rows:\n  raise ValueError('x')\n try:\n  cur = con.cursor()\n"
+         "  cur.execute(\"BEGIN\")\n  cur.executemany(U, rows)\n  if len(rows) < 3:\n   raise RuntimeError('y')\n"
+         "  con.commit()\n  return len(rows)\n except Exception:\n  con.rollback()\n  raise\n"
+         "def main(con):\n w(con, [1, 2])\n df = T.call('a', '')", []),
+        # try 里 raise, finally 里提交: 走完 finally 再算出口
+        (api + "def w(con):\n try:\n  con.execute(\"INSERT INTO t VALUES(1)\")\n  raise ValueError('x')\n"
+         " finally:\n  con.commit()\n"
+         "def main(con):\n try:\n  w()\n except ValueError:\n  pass\n df = T.call('a', '')", []),
+        # 还没写就提前返回
+        (api + "def up(con, rows):\n if not rows:\n  return 0\n con.executemany(U, rows)\n con.commit()\n"
+         " return len(rows)\ndef main(con):\n up(con, [])\n df = T.call('a', '')", []),
     ]
     for i, (src, want) in enumerate(good):
         assert scan(src) == want, (i, src, scan(src))

@@ -164,9 +164,12 @@ def refresh_fundflow(conn, force=False):
             break
         time.sleep(0.2)
     # 接口全部调完再写: 写一个板块就去调下一个板块的接口, 等于握着行情库的写锁横跨几百次接口调用
-    # (tests/test_db_lock_across_io.py)
+    # (tests/test_db_lock_across_io.py)。逐板块容错(同改之前的语义): 一个板块的数据缺列不连累其余板块
     for code, df in fetched:
-        _upsert_fflow(conn, code, df)
+        try:
+            _upsert_fflow(conn, code, df)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ✗ {code} 资金流写库失败: {type(e).__name__}: {str(e)[:60]}")
     conn.commit()
     print(f"[sectors] 资金流结束 {time.time()-t0:.0f}s")
 
