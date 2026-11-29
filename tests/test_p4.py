@@ -59,26 +59,32 @@ def test_yday_etf_parallel(tmp_path, monkeypatch):
 
 # ── ④ GDP TTM ──
 
-def test_gdp_ttm_smoothing(server_app):
-    """TTM优先: 有季度数据时用TTM, 无数据回落年度"""
+def test_gdp_ttm_from_database(server_app, tmp_path):
+    """滚动 4 季 GDP 读 macro.db 的 gdp_ttm 序列(更新链每天维护), 不在页面请求里调接口 —
+    原先 _load_gdp_ttm() 现调 tushare, 本机连不上 tushare.pro 时页面要等接口超时。哪些日期用哪个季度、
+    回落手填年度值, 见 tests/test_macro_server.py"""
     from server import macro
-    ttm = macro._load_gdp_ttm()
-    if ttm:  # 有token时
-        # 2026Q3 TTM应≈4×近季平均≈540万亿量级(实际2025Q4=140.19万亿×4≈560)
-        # 具体值由数据决定, 只验证存在且合理
-        latest_q = max(ttm.keys())
-        v = ttm[latest_q]
-        assert 100 < v < 200  # 万亿量级(≈140)
-        g = macro._gdp_ttm_for("2026-10-30")
-        assert g is not None and 100 < g < 200
-    else:  # 无token时返回空, 上层走GDP_ANNUAL
-        assert macro._gdp_ttm_for("2026-10-30") is None
+    import sqlite3
+    assert macro._load_gdp_ttm(tmp_path / "none.db") == {}
+    db = tmp_path / "macro.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE macro_data(code TEXT, date TEXT, value REAL)")
+    con.executemany("INSERT INTO macro_data VALUES('gdp_ttm', ?, ?)",
+                    [("2025-09-30", 138.75), ("2025-12-31", 140.19), ("2026-09-30", 145.9)])
+    con.commit()
+    con.close()
+    ttm = macro._load_gdp_ttm(db)
+    assert ttm == {(2025, 3): 138.75, (2025, 4): 140.19, (2026, 3): 145.9}
+    assert macro._gdp_ttm_for("2026-10-30", ttm) == 145.9     # 10 月 25 日起用三季度
+    assert macro._gdp_ttm_for("2026-05-06", ttm) == 140.19    # 2026Q1 库里没有: 往前找到上年四季度
+    assert macro._gdp_ttm_for("2026-10-30", macro._load_gdp_ttm(tmp_path / "none.db")) is None  # 没有数据 → 回落 GDP_ANNUAL
 
 
 def test_buffett_uses_ttm():
     """buffett()源码含TTM优先调用"""
     src = (REPO / "server" / "macro.py").read_text(encoding="utf-8")
-    assert "_gdp_ttm_for(d) or _gdp_for" in src
+    assert "_gdp_ttm_for(d, ttm) or _gdp_for" in src
+    assert "T.call(" not in src and "import tushare_api" not in src   # 只读库, 不在请求里调接口
 
 
 # ── ② float_date分片 ──

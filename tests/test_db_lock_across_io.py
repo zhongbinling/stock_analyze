@@ -95,6 +95,45 @@ def test_etf_flow_refresh_does_not_hold_the_write_lock_across_api_calls(tmp_path
     assert _count(path, "SELECT COUNT(*) FROM etf_share") == 198
 
 
+def test_macro_refresh_does_not_hold_the_write_lock_across_api_calls(tmp_path, monkeypatch):
+    """宏观策略页的数据源(利率 / 汇率 / 货币 / 物价 / 景气度 / GDP / 海外市场), 更新链每轮 17 次取数:
+    取数期间宏观库要写得进去 — 页面上编辑舆情事件、新闻抓取、AI 分析写的都是这个库"""
+    import fetch_macro as FM
+    import macro_defs as MD
+    path = tmp_path / "macro.db"
+    monkeypatch.setattr(FM, "DB_PATH", path)
+    seen, cols = [], {"date": "20261127", "trade_date": "20261127", "y10": 4.0, "y2": 3.5, "3m": 2.0, "1y": 2.4,
+                      "on": 1.5, "5y": 4.5, "bid_close": 6.5, "ask_close": 6.7, "month": "202610",
+                      "pmi010000": 50.0, "pmi010400": 51.0, "pmi010500": 49.5, "pmi020100": 54.0, "pmi030000": 52.0,
+                      "nt_yoy": 2.0, "ppi_yoy": 0.5, "m1_yoy": 4.4, "m2_yoy": 7.1, "inc_month": 11429.0,
+                      "stk_endval": 469.16, "quarter": "2026Q3", "gdp": 1071071.0, "gdp_yoy": 4.6}
+    close = {"AU.SHF": 800.0, "SC.INE": 600.0}               # 期货与指数共用 close 列: 各自在合理值域内
+
+    def fake_call(api, fields="", **kw):
+        seen.append(writable(path))
+        row = {c: cols.get(c) for c in fields.split(",")}
+        if "close" in row:
+            row["close"] = close.get(kw.get("ts_code"), 20000.0)
+        return pd.DataFrame([row])
+
+    def fake_page(page=1):
+        seen.append(writable(path))
+        return [{"SOLAR_DATE": "2026-11-27 00:00:00", "EMM00588704": 1.2, "EMM00166462": 1.3,
+                 "EMM00166466": 1.6, "EMM00166469": 2.0}]
+    monkeypatch.setattr(FM.T, "call", fake_call)
+    monkeypatch.setattr(FM.T, "has_token", lambda: True)
+    monkeypatch.setattr(FM.em_api, "treasury_yield_page", fake_page)
+    res = FM.refresh(path=path, today="2026-11-29")
+    assert res["sources"] == 12 and res["failed"] == {} and res["rejected"] == 0, res
+    # 库是空的, 这次每个数据源都做全量, 调用次数比平时的日增(17 次)多: 不管多少次, 每一次取数期间库里都没有没提交的写
+    assert len(seen) >= 17 and seen == [True] * len(seen), seen
+    con = sqlite3.connect(str(path))
+    codes = sorted(r[0] for r in con.execute("SELECT DISTINCT code FROM macro_data"))
+    con.close()
+    # 31 个序列里只差单季 GDP 与滚动四季 GDP: 假数据只给了一季的累计值, 差分不出单季
+    assert codes == sorted(set(MD.SERIES) - {"gdp_q", "gdp_ttm"}), codes
+
+
 def test_sectors_refresh_lists_does_not_hold_the_write_lock_across_api_calls(tmp_path, monkeypatch):
     """更新链每轮都走: 写完行业清单再去取概念清单 — 取的时候行业那一批已经提交"""
     import sectors as SE

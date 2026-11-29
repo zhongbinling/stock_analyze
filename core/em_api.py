@@ -397,3 +397,28 @@ def em_pool_stats(date: str) -> dict:
     return {"zt_count": zt_n, "dt_count": dt_n, "zb_count": zb_n,
             "zb_rate": zb_rate, "lb_max": lb_max, "lb2_count": lb2,
             "prev_zt_chg": prev_chg}
+
+
+# ---------------------------------------------------------------- 宏观: 中美国债收益率(数据中心)
+
+EM_TREASURY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+EM_DC_HEADERS = {"User-Agent": _UA["User-Agent"], "Accept": "application/json"}
+EM_TREASURY_PAGE = 500        # 服务端的页长上限(请求更大的页也只回 500 行)
+EM_TREASURY_FIELDS = {"cn2y": "EMM00588704", "cn5y": "EMM00166462",
+                      "cn10y": "EMM00166466", "cn30y": "EMM00166469"}
+
+
+def treasury_yield_page(page: int = 1) -> list:
+    """东财数据中心「中美国债收益率」的一页(按日期倒序, 每页最多 EM_TREASURY_PAGE 行), 返回原始行(字典)列表。
+
+    行里的键: SOLAR_DATE('2026-11-27 00:00:00') 与各期限的字段码(EM_TREASURY_FIELDS 的值; 那天没有数的是 None)。
+    字段码的含义是按数值核对的: 中国 10 年 − 中国 2 年 = 接口自带的 10Y−2Y 利差字段, 美国各期限与 tushare
+    us_tycr 同日的值逐位相同。tushare 的中债收益率曲线(yc_cb)要单独的权限, 这个 token 调不了。"""
+    j = _get(EM_TREASURY_URL, {"reportName": "RPTA_WEB_TREASURYYIELD", "columns": "ALL",
+                               "pageNumber": str(page), "pageSize": str(EM_TREASURY_PAGE),
+                               "sortTypes": "-1", "sortColumns": "SOLAR_DATE",
+                               "source": "WEB", "client": "WEB"},
+             retries=2, headers=EM_DC_HEADERS)
+    if not j.get("success"):
+        raise RuntimeError(f"东财数据中心: {j.get('message')}")
+    return (j.get("result") or {}).get("data") or []

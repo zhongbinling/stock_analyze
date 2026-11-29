@@ -141,3 +141,41 @@ code {
 .hist-row:hover td { background: var(--grid); }
 
 #btnFull { font-size: 14px; padding: 3px 8px; }
+
+/* ---- 宏观策略页: 页内导航 / 关键指标 / 时间范围 / 图表格 ---- */
+.mnav { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
+.mnav a { padding: 4px 11px; border-radius: 14px; background: var(--grid); color: var(--ink2); font-size: 13px; }
+.mnav a:hover { color: var(--ink); text-decoration: none; }
+/* 关键指标: 宽屏一行八张, 窄一点排成两行四张(不排成 7 + 1); 窄屏(视口 ≤ 600px, 这时卡片不到约 560px)四列放不下数值, 排成两列 */
+.mkpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+@media (min-width: 1180px) { .mkpi-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .mkpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.mkpi { display: block; min-width: 0; padding: 9px 12px; border: 1px solid var(--grid); border-radius: 10px;
+  background: var(--page); color: var(--ink); }
+.mkpi:hover { border-color: var(--blue); text-decoration: none; }
+.mkpi-l { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mkpi-v { font-size: 21px; font-weight: 600; line-height: 1.35; }
+.mkpi-u { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--ink2); }
+.mkpi-x { margin: 0 2px; font-size: 14px; font-weight: 400; color: var(--muted); }
+.mkpi-d { font-size: 11.5px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mkpi-e { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mk-up { color: var(--red); } .mk-down { color: var(--aqua); }   /* 只表示方向: 涨红跌绿, 与行情页一致 */
+.mk-date { color: var(--muted); }
+.mtile-s .mk-delta { color: var(--ink2); }          /* 图上方说明里的「较上期」: 比日期清楚一档, 不标涨跌色 */
+.mrange { display: flex; gap: 4px; align-items: center; }
+.mrange .btn.small.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+/* 图表格: 最小列宽 390px; 窄屏(容器不到 390px)时整列跟着容器收窄, 不向右溢出卡片 */
+.mgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(390px, 100%), 1fr)); gap: 6px 22px; }
+.mtile { min-width: 0; margin-top: 12px; scroll-margin-top: 12px; }
+.mtile-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.mtile-t { font-size: 13px; color: var(--ink2); }
+.mtile-s { min-height: 19px; font-size: 12px; color: var(--muted); }
+.mgrid .mtile-s { min-height: 36px; }                              /* 留两行: 同一行的几张图上下对齐 */
+.mtile-s b { color: var(--ink); font-weight: 600; }
+.mchart { height: 210px; transition: opacity .15s; }
+.mchart.wide { height: 300px; }
+#chartBuffett { height: 320px; }
+.mtable { margin-top: 6px; max-height: 300px; overflow: auto; }
+.mtable .table td, .mtable .table th { font-variant-numeric: tabular-nums; }
+#mTable th, #mTable .mk-nowrap { white-space: nowrap; }
+.mfilter .input { min-width: 0; }                                  /* 事件库筛选栏: 按各自写的宽度排, 不撑成三行 */

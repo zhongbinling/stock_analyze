@@ -2,8 +2,10 @@
 """行情库(core/data/sentiment.db)只读统计: 数据集状态 / 最新日期 / 缺失天数
 
 只读连接(URI mode=ro), 不import core模块(避免拉起pandas); 配置读 core/config.yaml。
+例外: 宏观策略页的宏观序列那一行读 core/macro_defs.py(纯常量, 不拉起 pandas)。
 """
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -118,9 +120,30 @@ def pipeline_stats() -> dict:
         q("bk", "SELECT COUNT(*), MAX(date) FROM sector_scores WHERE code LIKE 'BK%'")
         q("sw1", "SELECT COUNT(*), MAX(date) FROM sector_scores WHERE code LIKE 'SW1_%'")
         q("sw2", "SELECT COUNT(*), MAX(date) FROM sector_scores WHERE code LIKE 'SW2_%'")
+        # 宏观策略页: 利率 / 汇率 / 货币 / 物价 / 景气度 / GDP / 海外市场(macro.db 的 macro_data; 更新链日志的增量计数)
+        mc = _macro_conn()
+        if mc is not None:
+            try:
+                out["macro"] = mc.execute("SELECT COUNT(*), MAX(date) FROM macro_data").fetchone()
+            except sqlite3.Error:
+                out["macro"] = (0, None)
+            finally:
+                mc.close()
         return {k: {"rows": r[0] or 0, "last": r[1]} for k, r in out.items()}
     finally:
         con.close()
+
+
+MACRO_DB = CORE / "data" / "macro.db"
+
+
+def _macro_conn():
+    """macro.db 的只读连接; 库不存在返回 None"""
+    if not MACRO_DB.exists():
+        return None
+    con = sqlite3.connect(f"file:{MACRO_DB.as_posix()}?mode=ro", uri=True)
+    con.execute("PRAGMA busy_timeout=3000")
+    return con
 
 
 def score_datasets() -> list:
@@ -386,7 +409,10 @@ _REPAIR_DS = {"sw_breadth": "sw_breadth", "sw_pool": "sw_pool",
               # 各板块 / 各指数一行资产, 映射到同一个补全数据集
               "board_margin_cyb": "board_margin", "board_margin_kcb": "board_margin",
               "index_breadth_399001": "index_breadth", "index_breadth_399006": "index_breadth",
-              "index_breadth_000688": "index_breadth"}
+              "index_breadth_000688": "index_breadth",
+              # 宏观策略页的宏观序列(macro.db): 数据管理页那一行的资产 → 全量重拉的数据集。
+              # 它不在 _ASSET_DATE_TABLES 里(不走交易日历), 所以缺口体检不会报它, 这条映射只供补全行取数
+              "macro": "macro_hist"}
 # 注: raw_daily/raw_mf 无定向补全通道(纯链路内自愈), 不入本表 —
 # 否则修复诊断会误报"回补零写入"
 # 兼容别名(D1-19期名称)
@@ -702,6 +728,8 @@ def datasets() -> list:
                             "note": f"{r[1]} 个三级指数 · 数据至{r[3]}"})
         except sqlite3.Error:
             pass
+        # 宏观策略页的宏观序列(macro.db): 不走交易日历、不算完成度, 单独一行
+        out.append(_macro_dataset())
         return out
     except sqlite3.Error as e:
         return [{"code": "db", "name": "行情库", "source": "--", "rows": 0,
@@ -712,3 +740,81 @@ def datasets() -> list:
         except sqlite3.Error:
             pass
         con.close()
+
+
+def _macro_defs():
+    """序列登记表 core/macro_defs.py(纯常量与纯函数, 不拉起 pandas)。
+
+    按文件路径加载, 这个模块自己不把 core/ 加进 sys.path(core/ 下有 db.py、backup.py 这类与别处同名的模块)。
+    已经加载过就用那一份, 不重复执行文件。加载失败(文件损坏、正被改写)时不留半成品在 sys.modules 里:
+    下一次调用重新加载。(server/macro.py 为了 import fetch_float, 早就在模块顶层把 core/ 插进了 sys.path —
+    那是改版前就有的写法; 先开数据管理页、后开宏观页时, 第一次加载登记表的是这里。)"""
+    import importlib.util
+    MD = sys.modules.get("macro_defs")
+    if MD is None:
+        path = CORE / "macro_defs.py"
+        spec = importlib.util.spec_from_file_location("macro_defs", path)
+        if spec is None or not path.exists():
+            raise FileNotFoundError(f"序列登记表不在: {path}")
+        MD = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(MD)
+        sys.modules["macro_defs"] = MD           # 执行成功才登记
+    return MD
+
+
+def _macro_dataset(today: str | None = None) -> dict:
+    """宏观策略页的宏观序列(macro.db 的 macro_data: 一个序列一行一个观测值)在数据管理页里的那一行。
+
+    这些序列不走 A 股交易日历(美债按美国工作日、离岸人民币 24 小时交易、月频季频按发布节奏), 所以不进缺口体检、
+    也不算完成度。健康度逐个序列按「距所属期期末的天数」判(规则在 core/macro_defs.py), 取最差的那个,
+    落后的序列在说明里点名; 一个观测值都没有的序列单独列出(多半是 token 没有那个接口的权限)。
+    登记表(有哪些序列、各自的频率)从 core/macro_defs.py 读(_macro_defs)。"""
+    row = {"code": "macro", "name": "宏观数据·利率/汇率/货币/物价/景气/GDP/海外",
+           "source": "tushare+东财数据中心", "db": "macro.db", "rows": 0, "codes": 0,
+           "first": None, "last": None, "completeness": None, "missing_n": 0, "missing_recent": [],
+           "health": "bad",
+           "note": "未采集 — 更新链的「抓取」步骤每天增量, 或在这里点[补全]做一次全量"}
+    con = _macro_conn()
+    if con is None:
+        return row
+    try:
+        stats = con.execute("SELECT code, COUNT(*), MIN(date), MAX(date) FROM macro_data "
+                            "GROUP BY code").fetchall()
+    except sqlite3.Error:
+        return row                                     # 库在、表还没建: 同「未采集」
+    finally:
+        con.close()
+    if not stats:
+        return row
+    MD = _macro_defs()
+    today = today or _today()
+    last_of = {r[0]: r[3] for r in stats}
+    worst, behind, empty = "ok", [], []
+    for spec in MD.SERIES.values():
+        health = MD.staleness(spec, last_of.get(spec.code), today)
+        if health == "none":
+            empty.append(spec.short)
+            continue
+        if health != "ok":
+            behind.append(f"{spec.short}至{last_of[spec.code]}({'落后' if health == 'warn' else '停更'})")
+        worst = max(worst, health, key=_HEALTH_RANK.__getitem__)
+    by_freq = {f: [d for c, n, _a, d in stats if c in MD.SERIES and MD.SERIES[c].freq == f] for f in (MD.D, MD.M, MD.Q)}
+    daily = max(by_freq[MD.D]) if by_freq[MD.D] else None
+    monthly = max(by_freq[MD.M]) if by_freq[MD.M] else None
+    quarter = max(by_freq[MD.Q]) if by_freq[MD.Q] else None
+    note = f"{len(stats)} 个序列 / 共 {len(MD.SERIES)} 个"
+    if daily:
+        note += f" · 日频至 {daily}"
+    if monthly:
+        note += f" · 月频至 {monthly[:7]}"
+    if quarter:
+        note += f" · 季频至 {int(quarter[:4])}Q{(int(quarter[5:7]) - 1) // 3 + 1}"
+    if empty:
+        note += f" · 未取到: {'、'.join(empty)}"
+    if behind:
+        note += f" · {'、'.join(behind)}"
+    return {"code": "macro", "name": row["name"], "source": row["source"], "db": "macro.db",
+            "rows": sum(r[1] for r in stats), "codes": len(stats),
+            "first": min(r[2] for r in stats), "last": daily or max(r[3] for r in stats),
+            "completeness": None, "missing_n": 0, "missing_recent": [],
+            "health": worst if worst != "ok" else ("warn" if empty else "ok"), "note": note}

@@ -251,6 +251,15 @@ def _isolate_stock_db(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_macro_db(tmp_path, monkeypatch):
+    """每个测试默认把 core/fetch_macro.py 的库路径指到临时库 — 宏观序列(macro_data: 利率 / 汇率 / 货币 / 物价 /
+    景气度 / GDP / 海外市场)的采集、回补、status 都按这个常量找库, 连接一建立就会建表:
+    不带 path 的调用落不到生产的 macro.db。各测试文件自带的夹具在其后执行, 行为不变。"""
+    import fetch_macro as FM
+    monkeypatch.setattr(FM, "DB_PATH", tmp_path / "_isolated_macro.db")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_views_store(tmp_path, monkeypatch):
     """每个测试默认把生成类任务的输出目录(server.jobs.VIEWS_STORE)与它的"仓库根"(jobs.ROOT)指到临时目录 —
     server_app 夹具只隔离了 app.db, 生成任务按这两个常量往仓库里写文件: 视图落在 views_store/,

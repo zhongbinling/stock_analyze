@@ -2,16 +2,224 @@
 {% block title %}宏观策略 · {{ app_name }}{% endblock %}
 {% block content %}
 <script src="{{ url_for('static', filename='js/echarts.min.js') }}"></script>
-<section class="card">
+
+<nav class="mnav">
+  <a href="#sec-overview">宏观总览</a>
+  <a href="#sec-valuation">估值</a>
+  <a href="#sec-rates">利率与流动性</a>
+  <a href="#sec-money">货币与信用</a>
+  <a href="#sec-activity">景气与通胀</a>
+  <a href="#sec-overseas">海外市场</a>
+  <a href="#sec-float">月度解禁</a>
+  <a href="#sec-events">舆情事件库</a>
+  <a href="#sec-tools">工具</a>
+</nav>
+
+<section class="card" id="sec-overview">
+  <div class="row-flex spread">
+    <h2 style="margin:0">宏观总览</h2>
+    <div class="mrange">
+      <span class="hint">图表时间范围</span>
+      <button class="btn small" data-years="3">3年</button>
+      <button class="btn small active" data-years="5">5年</button>
+      <button class="btn small" data-years="10">10年</button>
+      <button class="btn small" data-years="0">全部</button>
+    </div>
+  </div>
+  <div class="mkpi-grid" id="mcKpi"></div>
+  <p class="hint" id="mcState">加载中…</p>
+</section>
+
+<section class="card" id="sec-valuation">
+  <h2>估值</h2>
+  <div class="mtile" id="tile-buffett">
+    <div class="mtile-h">
+      <span class="mtile-t">总市值 / GDP · 巴菲特指标</span>
+      <button class="btn small" data-tbl="buffett" title="切换到表格看最近 10 期的数值">表</button>
+    </div>
+    <div class="mtile-s" id="bfState">加载中…</div>
+    <div class="mchart wide" id="chartBuffett"></div>
+    <div class="mtable" id="tbl-buffett" style="display:none"></div>
+    <p class="hint">全A总市值 ÷ 滚动 4 季 GDP(取截至当日已公布的最近一个季度)。80% / 100% 是常用的关注阈值;
+      线按所在区间着色(低于 80% 蓝 / 80 ~ 100% 琥珀 / 高于 100% 红)。图下方可以拖动缩放, 鼠标在图上滚轮缩放。</p>
+  </div>
+  <div class="mgrid">
+    <div class="mtile" id="tile-pe_all">
+      <div class="mtile-h"><span class="mtile-t">全A市盈率 PE(TTM)</span><button class="btn small" data-tbl="pe_all">表</button></div>
+      <div class="mtile-s" id="sub-pe_all"></div>
+      <div class="mchart" id="ch-pe_all"></div>
+      <div class="mtable" id="tbl-pe_all" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-pb_all">
+      <div class="mtile-h"><span class="mtile-t">全A市净率 PB</span><button class="btn small" data-tbl="pb_all">表</button></div>
+      <div class="mtile-s" id="sub-pb_all"></div>
+      <div class="mchart" id="ch-pb_all"></div>
+      <div class="mtable" id="tbl-pb_all" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-pe300">
+      <div class="mtile-h"><span class="mtile-t">沪深300市盈率 PE(TTM)</span><button class="btn small" data-tbl="pe300">表</button></div>
+      <div class="mtile-s" id="sub-pe300"></div>
+      <div class="mchart" id="ch-pe300"></div>
+      <div class="mtable" id="tbl-pe300" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-erp">
+      <div class="mtile-h"><span class="mtile-t">股债利差(全A盈利收益率 − 中国10年期国债收益率)</span><button class="btn small" data-tbl="erp">表</button></div>
+      <div class="mtile-s" id="sub-erp"></div>
+      <div class="mchart" id="ch-erp"></div>
+      <div class="mtable" id="tbl-erp" style="display:none"></div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-rates">
+  <h2>利率与流动性</h2>
+  <div class="mgrid">
+    <div class="mtile" id="tile-cn_gov">
+      <div class="mtile-h"><span class="mtile-t">中国国债收益率(2 / 10 / 30 年)</span><button class="btn small" data-tbl="cn_gov">表</button></div>
+      <div class="mtile-s" id="sub-cn_gov"></div>
+      <div class="mchart" id="ch-cn_gov"></div>
+      <div class="mtable" id="tbl-cn_gov" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-us_gov">
+      <div class="mtile-h"><span class="mtile-t">美国国债收益率(2 / 10 年)</span><button class="btn small" data-tbl="us_gov">表</button></div>
+      <div class="mtile-s" id="sub-us_gov"></div>
+      <div class="mchart" id="ch-us_gov"></div>
+      <div class="mtable" id="tbl-us_gov" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-spread">
+      <div class="mtile-h"><span class="mtile-t">中美10年期国债利差(中国 − 美国)</span><button class="btn small" data-tbl="spread">表</button></div>
+      <div class="mtile-s" id="sub-spread"></div>
+      <div class="mchart" id="ch-spread"></div>
+      <div class="mtable" id="tbl-spread" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-rates">
+      <div class="mtile-h"><span class="mtile-t">国内利率: Shibor 与 LPR</span><button class="btn small" data-tbl="rates">表</button></div>
+      <div class="mtile-s" id="sub-rates"></div>
+      <div class="mchart" id="ch-rates"></div>
+      <div class="mtable" id="tbl-rates" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-on">
+      <div class="mtile-h"><span class="mtile-t">Shibor 隔夜(资金面松紧)</span><button class="btn small" data-tbl="on">表</button></div>
+      <div class="mtile-s" id="sub-on"></div>
+      <div class="mchart" id="ch-on"></div>
+      <div class="mtable" id="tbl-on" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-fx">
+      <div class="mtile-h"><span class="mtile-t">美元兑离岸人民币</span><button class="btn small" data-tbl="fx">表</button></div>
+      <div class="mtile-s" id="sub-fx"></div>
+      <div class="mchart" id="ch-fx"></div>
+      <div class="mtable" id="tbl-fx" style="display:none"></div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-money">
+  <h2>货币与信用</h2>
+  <div class="mgrid">
+    <div class="mtile" id="tile-money">
+      <div class="mtile-h"><span class="mtile-t">货币供应量同比: M1 与 M2</span><button class="btn small" data-tbl="money">表</button></div>
+      <div class="mtile-s" id="sub-money"></div>
+      <div class="mchart" id="ch-money"></div>
+      <div class="mtable" id="tbl-money" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-m1m2">
+      <div class="mtile-h"><span class="mtile-t">M1 − M2 同比剪刀差</span><button class="btn small" data-tbl="m1m2">表</button></div>
+      <div class="mtile-s" id="sub-m1m2"></div>
+      <div class="mchart" id="ch-m1m2"></div>
+      <div class="mtable" id="tbl-m1m2" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-sf">
+      <div class="mtile-h"><span class="mtile-t">社会融资规模增量(当月值)</span><button class="btn small" data-tbl="sf">表</button></div>
+      <div class="mtile-s" id="sub-sf"></div>
+      <div class="mchart" id="ch-sf"></div>
+      <div class="mtable" id="tbl-sf" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-sfyoy">
+      <div class="mtile-h"><span class="mtile-t">社融存量同比</span><button class="btn small" data-tbl="sfyoy">表</button></div>
+      <div class="mtile-s" id="sub-sfyoy"></div>
+      <div class="mchart" id="ch-sfyoy"></div>
+      <div class="mtable" id="tbl-sfyoy" style="display:none"></div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-activity">
+  <h2>景气与通胀</h2>
+  <div class="mgrid">
+    <div class="mtile" id="tile-pmi">
+      <div class="mtile-h"><span class="mtile-t">采购经理指数 PMI</span><button class="btn small" data-tbl="pmi">表</button></div>
+      <div class="mtile-s" id="sub-pmi"></div>
+      <div class="mchart" id="ch-pmi"></div>
+      <div class="mtable" id="tbl-pmi" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-pmi_sub">
+      <div class="mtile-h"><span class="mtile-t">制造业 PMI 分项: 生产与新订单</span><button class="btn small" data-tbl="pmi_sub">表</button></div>
+      <div class="mtile-s" id="sub-pmi_sub"></div>
+      <div class="mchart" id="ch-pmi_sub"></div>
+      <div class="mtable" id="tbl-pmi_sub" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-price">
+      <div class="mtile-h"><span class="mtile-t">物价同比: CPI 与 PPI</span><button class="btn small" data-tbl="price">表</button></div>
+      <div class="mtile-s" id="sub-price"></div>
+      <div class="mchart" id="ch-price"></div>
+      <div class="mtable" id="tbl-price" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-gdp">
+      <div class="mtile-h"><span class="mtile-t">GDP 累计同比(官方)</span><button class="btn small" data-tbl="gdp">表</button></div>
+      <div class="mtile-s" id="sub-gdp"></div>
+      <div class="mchart" id="ch-gdp"></div>
+      <div class="mtable" id="tbl-gdp" style="display:none"></div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-overseas">
+  <h2>海外市场</h2>
+  <div class="mgrid">
+    <div class="mtile" id="tile-global">
+      <div class="mtile-h"><span class="mtile-t">全球主要指数(窗口起点 = 0%)</span><button class="btn small" data-tbl="global">表</button></div>
+      <div class="mtile-s" id="sub-global"></div>
+      <div class="mchart" id="ch-global"></div>
+      <div class="mtable" id="tbl-global" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-us_term">
+      <div class="mtile-h"><span class="mtile-t">美国国债期限利差(10年 − 2年; 负值 = 倒挂)</span><button class="btn small" data-tbl="us_term">表</button></div>
+      <div class="mtile-s" id="sub-us_term"></div>
+      <div class="mchart" id="ch-us_term"></div>
+      <div class="mtable" id="tbl-us_term" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-gold">
+      <div class="mtile-h"><span class="mtile-t">沪金主力连续(元/克)</span><button class="btn small" data-tbl="gold">表</button></div>
+      <div class="mtile-s" id="sub-gold"></div>
+      <div class="mchart" id="ch-gold"></div>
+      <div class="mtable" id="tbl-gold" style="display:none"></div>
+    </div>
+    <div class="mtile" id="tile-crude">
+      <div class="mtile-h"><span class="mtile-t">INE 原油主力连续(元/桶)</span><button class="btn small" data-tbl="crude">表</button></div>
+      <div class="mtile-s" id="sub-crude"></div>
+      <div class="mchart" id="ch-crude"></div>
+      <div class="mtable" id="tbl-crude" style="display:none"></div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-float">
+  <h2>月度解禁总市值 <span class="hint" id="flState">加载中…</span></h2>
+  <p class="hint">解禁股数×股价 — 已发生(历史)用<b>解禁日前收</b>, 当月未发生与未来用<b>最新收盘价</b>预判(滚动更新);
+    数据来自 tushare share_float, 按公告月全量拉取、解禁月分桶聚合</p>
+  <div class="mchart wide" id="chartFloat"></div>
+</section>
+
+<section class="card" id="sec-events">
   <h2>宏观舆情事件库 <span class="hint" id="mStats">加载中…</span></h2>
   <div class="row-flex" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
     {% for lv, (name, desc) in levels.items() | reverse %}
-    <span class="hint" style="padding:2px 8px;border:1px solid var(--line,#ddd);border-radius:6px">
+    <span class="hint" style="padding:2px 8px;border:1px solid var(--grid);border-radius:6px">
       <b>{{ name }}</b> {{ desc }} · <span id="cnt{{ lv }}">--</span>条
     </span>
     {% endfor %}
   </div>
-  <div class="row-flex" style="flex-wrap:wrap;gap:8px;align-items:center">
+  <div class="row-flex mfilter" style="flex-wrap:wrap;gap:8px;align-items:center">
     <select class="input" id="fLevel" style="width:110px">
       <option value="">全部等级</option>
       <option value="1">L1</option><option value="2">L2</option>
@@ -30,7 +238,7 @@
     <input class="input" id="fQ" placeholder="关键词(标题/内容)" style="width:150px">
     <button class="btn primary" id="btnSearch">检索</button>
     <button class="btn" id="btnReset">重置</button>
-    <span style="border-left:1px solid var(--line,#ddd);height:20px"></span>
+    <span style="border-left:1px solid var(--grid);height:20px"></span>
     <button class="btn" id="btnEvCsv" title="按当前筛选条件导出CSV">导出CSV</button>
     <select class="input" id="purgeLv" style="width:80px" title="批量清理≤该等级的事件(受日期筛选约束)">
       <option value="1">≤L1</option><option value="2">≤L2</option>
@@ -49,8 +257,8 @@
   <div id="evDetailBody"></div>
 </section>
 
-<section class="card">
-  <h2>手工新增</h2>
+<section class="card" id="sec-tools">
+  <h2>手工新增事件</h2>
   <div class="row-flex" style="flex-wrap:wrap;gap:8px;align-items:center">
     <input class="input" type="date" id="nDate" style="width:140px">
     <select class="input" id="nLevel" style="width:110px">
@@ -69,20 +277,6 @@
     <button class="btn primary" id="btnAdd">新增事件</button>
     <span class="hint" id="addMsg"></span>
   </div>
-</section>
-
-<section class="card">
-  <h2>总市值/GDP · 巴菲特指标 <span class="hint" id="bfState">加载中…</span></h2>
-  <p class="hint">全A总市值(亿元, daily_basic自算) ÷ 上一年度GDP(万亿, 手填编辑值);
-    80%/100% 为常用关注阈值 — 分位为当前值在全史/近5年中的时间占比水位</p>
-  <div id="chartBuffett" style="height:280px"></div>
-</section>
-
-<section class="card">
-  <h2>月度解禁总市值 <span class="hint" id="flState">加载中…</span></h2>
-  <p class="hint">解禁股数×股价 — 已发生(历史)用<b>解禁日前收</b>, 当月未发生与未来用<b>最新收盘价</b>预判(滚动更新);
-    数据来自 tushare share_float, 按公告月全量拉取、解禁月分桶聚合</p>
-  <div id="chartFloat" style="height:280px"></div>
 </section>
 
 <section class="card">
@@ -180,6 +374,8 @@ async function load(page = 1) {
   p.set('page', page); p.set('limit', 30);
   try {
     const d = await api('/admin/api/macro/events?' + p.toString());
+    const all = Object.values(d.stats.by_level || {}).reduce((a, b) => a + b, 0);
+    $('mStats').textContent = '共 ' + all + ' 条' + (d.total !== all ? '(当前筛选 ' + d.total + ' 条)' : '');
     $('evTotal').textContent = `共 ${d.total} 条 · 第${d.page}/${d.pages}页`;
     // 类型下拉(首次填充)
     if (d.types && d.types.length && $('fType').options.length <= 1)
@@ -190,14 +386,14 @@ async function load(page = 1) {
     }
     $('mTable').innerHTML = '<tr><th>日期</th><th>等级</th><th>标题</th><th>类型</th><th>AI概要</th><th>来源</th><th></th></tr>'
       + (d.events.length ? d.events.map(e => `<tr>
-        <td class="hint">${esc(e.date)}</td>
+        <td class="hint mk-nowrap">${esc(e.date)}</td>
         <td>${LV_CLS[e.level] ? `<b style="color:${LV_NAME_COLORS[e.level] || '#555'}">L${e.level}</b>` : 'L' + e.level}</td>
         <td><a href="javascript:void(0)" data-ev="${esc(JSON.stringify(e)).replace(/"/g, '&quot;')}"
           style="color:inherit;text-decoration:underline;cursor:pointer">${esc(e.title)}</a></td>
-        <td class="hint">${esc(e.type || '--')}</td>
+        <td class="hint mk-nowrap">${esc(e.type || '--')}</td>
         <td class="hint" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
             title="${esc(e.ai_impact || '')}">${esc(e.ai_impact || '--')}</td>
-        <td class="hint">${(e.source || '').startsWith('ai_')
+        <td class="hint mk-nowrap">${(e.source || '').startsWith('ai_')
           ? `<b style="color:#6250d6">AI</b>` : esc(e.source || '--')}</td>
         <td>${e.id ? `<button class="btn small" data-del="${e.id}">删</button>` : ''}</td></tr>`).join('')
         : '<tr><td colspan="7" class="hint">无匹配事件</td></tr>');
@@ -391,92 +587,484 @@ async function loadNewsRun() {
 }
 loadNewsRun();
 setInterval(loadNewsRun, 15000);
+</script>
 
-// ── D1-20 F2: 月度解禁柱状图 ──
-(async () => {
-  try {
-    const d = await api('/admin/api/macro/float?hist=36&future=3');
+<script>
+// ── 宏观策略页改版: 宏观总览(关键指标 + 时间范围)、估值 / 利率与流动性 / 货币与信用 / 景气与通胀 / 海外市场的图表、
+//    巴菲特指标、月度解禁 ──
+// 数据一次取齐(/admin/api/macro/overview), 每张图按 PANELS 从同一份数据里挑序列; 巴菲特指标与解禁各取各的接口。
+// 颜色跟着页面的主题变量走, 切换昼夜主题时全部图表重建。
+(function () {
+  const CSRF = document.querySelector('meta[name="csrf-token"]').content;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  const DAY = 864e5;
+
+  async function api(url) {
+    const r = await fetch(url, {headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF}});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.msg || ('HTTP ' + r.status));
+    return j;
+  }
+
+  // ── 日期与数字 ──
+  const ts = s => { const p = s.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]).getTime(); };
+  const isoOf = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  const fmt = (v, n) => (v == null || !isFinite(v)) ? '--' : Number(v).toFixed(n);
+  const signed = (v, n) => (v == null || !isFinite(v)) ? '--' : (v > 0 ? '+' : '') + Number(v).toFixed(n);
+  const num = v => (v == null || v === '' || !isFinite(v)) ? '--' : String(+v);   // 接口给的数原样显示: 认不成数字的不往页面上写
+  const yearsBefore = (t, n) => { const d = new Date(t); d.setFullYear(d.getFullYear() - n); return d.getTime(); };
+
+  // ── 配色 ──
+  // 序列用应用现有的五个色相, 固定顺序 蓝 / 红 / 紫 / 琥珀 / 青: 图里第几条线用第几个, 同一个序列在所有图里是同一个颜色
+  // (这个顺序是枚举过全部排法选的: 相邻两个色相在红绿色弱下的分离度, 浅、深两种底色上都 ≥ 8)。文字、网格、悬浮框
+  // 取页面的主题变量, 取不到(极端情况)用下面的兜底值。
+  const PAL = {light: ['#2a78d6', '#e34948', '#6250d6', '#eda100', '#1baf7a'],
+               dark: ['#3987e5', '#e66767', '#6250d6', '#bf880f', '#199e70']};
+  const FALLBACK = {
+    light: {ink: '#0b0b0b', ink2: '#52514e', muted: '#898781', grid: '#e1e0d9', axis: '#c3c2b7', surface: '#fcfcfb', red: '#e34948', aqua: '#1baf7a'},
+    dark: {ink: '#f0efec', ink2: '#c3c2b7', muted: '#898781', grid: '#2c2c2a', axis: '#383835', surface: '#1a1a19', red: '#e66767', aqua: '#199e70'}};
+  const mode = () => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+  function theme() {
+    const m = mode();
+    const css = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+    const T = {mode: m, pal: PAL[m]};
+    for (const k of ['ink', 'ink2', 'muted', 'grid', 'axis', 'surface', 'red', 'aqua'])
+      T[k] = ((css && css.getPropertyValue('--' + k)) || '').trim() || FALLBACK[m][k];
+    return T;
+  }
+
+  // ── 每张图画哪些序列 ──
+  // codes: 图上的序列(顺序 = 配色顺序); tbl: 「表」里列出的序列(可以比图上的多); step: 画成阶梯线的(每月才发布一次的 LPR);
+  // bars: 柱; diverging: 正负两色; zero: 纵轴含 0 并画基线; rebase: 以窗口起点为 0% 归一化; mark: 水平参考线
+  const PANELS = [
+    {id: 'pe_all', codes: ['pe_all'], tbl: ['pe_all']},
+    {id: 'pb_all', codes: ['pb_all'], tbl: ['pb_all']},
+    {id: 'pe300', codes: ['pe300'], tbl: ['pe300']},
+    {id: 'erp', codes: ['erp'], zero: true, tbl: ['erp']},
+    {id: 'cn_gov', codes: ['cn10y', 'cn2y', 'cn30y'], tbl: ['cn10y', 'cn2y', 'cn5y', 'cn30y']},
+    {id: 'us_gov', codes: ['us10y', 'us2y'], tbl: ['us10y', 'us2y']},
+    {id: 'spread', codes: ['spread10y'], zero: true, area: true, tbl: ['spread10y']},
+    {id: 'rates', codes: ['shibor_3m', 'shibor_1y', 'lpr_1y', 'lpr_5y'], step: ['lpr_1y', 'lpr_5y'],
+     tbl: ['shibor_3m', 'shibor_1y', 'lpr_1y', 'lpr_5y']},
+    {id: 'on', codes: ['shibor_on'], tbl: ['shibor_on']},
+    {id: 'fx', codes: ['usdcnh'], tbl: ['usdcnh']},
+    {id: 'money', codes: ['m1_yoy', 'm2_yoy'], zero: true, tbl: ['m1_yoy', 'm2_yoy']},
+    {id: 'm1m2', codes: ['m1_m2'], bars: true, diverging: true, zero: true, tbl: ['m1_m2']},
+    {id: 'sf', codes: ['sf_inc'], bars: true, zero: true, tbl: ['sf_inc', 'sf_stock']},
+    {id: 'sfyoy', codes: ['sf_stock_yoy'], zero: true, tbl: ['sf_stock_yoy']},
+    {id: 'pmi', codes: ['pmi', 'pmi_nm', 'pmi_all'], mark: [{y: 50, text: '50 荣枯线'}], tbl: ['pmi', 'pmi_nm', 'pmi_all']},
+    {id: 'pmi_sub', codes: ['pmi_prod', 'pmi_order'], mark: [{y: 50, text: '50 荣枯线'}], tbl: ['pmi_prod', 'pmi_order']},
+    {id: 'price', codes: ['cpi_yoy', 'ppi_yoy'], zero: true, tbl: ['cpi_yoy', 'ppi_yoy']},
+    {id: 'gdp', codes: ['gdp_yoy'], step: ['gdp_yoy'], zero: true, tbl: ['gdp_yoy', 'gdp_q', 'gdp_ttm']},
+    {id: 'global', codes: ['spx', 'hsi', 'n225'], rebase: true, tbl: ['spx', 'hsi', 'n225']},
+    {id: 'us_term', codes: ['us_term'], zero: true, tbl: ['us_term']},
+    {id: 'gold', codes: ['gold'], tbl: ['gold']},
+    {id: 'crude', codes: ['crude'], tbl: ['crude']},
+  ];
+  // 顶部关键指标: 巴菲特指标 + 七个序列(with: 同一张卡里再列一个序列)
+  const KPI = [
+    {id: 'buffett', label: '总市值/GDP', tile: 'tile-buffett'},
+    {code: 'pe_all', label: '全A PE(TTM)', tile: 'tile-pe_all'},
+    {code: 'erp', label: '股债利差', tile: 'tile-erp'},
+    {code: 'cn10y', label: '中国10年期国债', tile: 'tile-cn_gov'},
+    {code: 'usdcnh', label: '美元/人民币', tile: 'tile-fx'},
+    {code: 'pmi', label: '制造业PMI', tile: 'tile-pmi'},
+    {code: 'cpi_yoy', with: 'ppi_yoy', label: 'CPI / PPI 同比', tile: 'tile-price'},
+    {code: 'm1_m2', label: 'M1−M2 剪刀差', tile: 'tile-m1m2'},
+  ];
+  // PMI 是扩散指数(没有单位, 也不是点位): 变化说成「点」而不是涨跌幅
+  const ABS_CHANGE = ['pmi', 'pmi_prod', 'pmi_order', 'pmi_nm', 'pmi_all'];
+
+  // ── 文字 ──
+  // 「较上期」怎么说, 看序列是什么: 利率(日频的 %)说基点; 同比、利差(月频 / 季频的 %, 以及 pp)说百分点 — 单位是 pp 的
+  // 序列数值后面已经带了 pp, 变化量就不再重复; 点位、价格说涨跌幅; PMI 是扩散指数, 说「点」; 倍数、金额说差值
+  function deltaText(s) {
+    const L = s.latest, v = L.value, p = L.prev;
+    if (p == null) return '';
+    if (ABS_CHANGE.includes(s.code)) return signed(v - p, s.decimals);
+    if (s.unit === 'pp') return signed(v - p, s.decimals);
+    if (s.unit === '%' && s.freq !== 'D') return signed(v - p, s.decimals) + 'pp';
+    if (s.unit === '%') return signed((v - p) * 100, 1) + 'bp';
+    if (s.unit) return signed(v - p, s.decimals);
+    return signed((v / p - 1) * 100, 2) + '%';
+  }
+  function latestText(s, many, dated) {
+    const L = s.latest, unit = s.unit === 'pp' ? 'pp' : s.unit;
+    return (many ? esc(s.short) + ' ' : '') + '<b>' + fmt(L.value, s.decimals) + '</b>' + esc(unit)
+         + (dated ? '<span class="mk-date">(' + esc(L.date.slice(5)) + ')</span>' : '')
+         + ' <span class="mk-delta">' + deltaText(s) + '</span>';
+  }
+  function subPanel(P, defs) {
+    if (!OV) return ERR.overview ? '加载失败: ' + esc(ERR.overview) : '加载中…';
+    if (!defs.length) return '暂无数据';
+    const dates = [...new Set(defs.map(s => s.latest.date))];        // 几条序列的最新日期不一样时(各自的休市日), 逐条标出
+    const h = (dates.length === 1 ? '最新 ' + esc(dates[0]) + ' · ' : '最新 · ')
+            + defs.map(s => latestText(s, defs.length > 1, dates.length > 1)).join(' · ');
+    if (defs.length === 1 && defs[0].latest.pct_all != null)
+      return h + ' · 全史分位 ' + fmt(defs[0].latest.pct_all, 1) + '%';
+    return h;
+  }
+  function pctColor(p, text) {
+    const c = p == null ? '' : p >= 80 ? 'var(--red)' : p <= 20 ? 'var(--blue)' : '';
+    return c ? '<span style="color:' + c + '">' + text + '</span>' : text;
+  }
+
+  // ── 图表配置 ──
+  // 横轴是时间轴(按真实日期间距; 月频 / 季频的点落在所属期的期末); 三年以上只在年头标年份
+  function axisLabel(v, span) {
+    const d = new Date(v), m = d.getMonth(), day = d.getDate();
+    if (span >= 900 * DAY) {
+      if (m === 0 && day <= 2) return String(d.getFullYear());
+      if (m === 11 && day >= 29) return String(d.getFullYear() + 1);
+      return '';
+    }
+    if (day === 1) return m === 0 ? String(d.getFullYear()) : (m + 1) + '月';
+    return (m + 1) + '/' + day;
+  }
+  const yLabel = v => (Math.abs(v) >= 10000 && v % 1000 === 0 ? v / 10000 + '万' : String(+v.toFixed(4)));   // 整千的才换算成「万」
+  function tip(T, dec, unit) {
+    return ps => {
+      const head = ps[0] && ps[0].value ? isoOf(ps[0].value[0]) : '';
+      const rows = ps.filter(p => p.value && p.value[1] != null).map(p => {
+        const d = isoOf(p.value[0]);
+        return '<div style="display:flex;justify-content:space-between;gap:14px;min-width:150px">'
+             + '<span>' + p.marker + esc(p.seriesName)
+             + (d !== head ? ' <span style="color:' + T.muted + '">' + d.slice(5) + '</span>' : '') + '</span>'
+             + '<b>' + fmt(p.value[1], dec) + esc(unit) + '</b></div>';
+      }).join('');
+      return '<div style="color:' + T.muted + ';font-size:11px;margin-bottom:2px">' + head + '</div>' + rows;
+    };
+  }
+  function base(T, o) {
+    return {
+      animation: false, backgroundColor: 'transparent', textStyle: {fontFamily: 'inherit'},
+      grid: {left: 6, right: o.right, top: o.legend ? 30 : 12, bottom: 4, containLabel: true},
+      tooltip: {trigger: 'axis', confine: true, backgroundColor: T.surface, borderColor: T.axis,
+                padding: [6, 10], textStyle: {color: T.ink, fontSize: 12},
+                extraCssText: 'box-shadow:0 2px 10px rgba(0,0,0,.14)',
+                axisPointer: {type: 'line', lineStyle: {color: T.axis, width: 1}},
+                formatter: tip(T, o.dec, o.unit)},
+      xAxis: {type: 'time', axisLine: {lineStyle: {color: T.grid}}, axisTick: {show: false},
+              axisLabel: {color: T.muted, fontSize: 10, hideOverlap: true, formatter: v => axisLabel(v, o.span)},
+              splitLine: {show: false}, axisPointer: {label: {show: false}}},
+      yAxis: {type: 'value', scale: !o.zero, splitNumber: 4, axisLine: {show: false}, axisTick: {show: false},
+              axisLabel: {color: T.muted, fontSize: 10, formatter: yLabel},
+              splitLine: {lineStyle: {color: T.grid, width: 1}}},
+      legend: {show: !!o.legend, top: 0, right: 0, icon: 'roundRect', itemWidth: 12, itemHeight: 3, itemGap: 12,
+               textStyle: {color: T.ink2, fontSize: 11}}
+    };
+  }
+  // 参考线的说明固定放在图的左上角(一小段虚线 + 文字): 文字要是跟着线走, 数据经过哪里就盖到哪里
+  // (实测: 巴菲特指标刚跌破 80% 的那几天, 放在右端的「80%」正好压在线上)
+  function markKey(T, marks, colorOf) {
+    let x = 0;
+    const out = [];
+    for (const m of marks) {
+      const w = [...m.text].reduce((a, ch) => a + (ch.charCodeAt(0) > 255 ? 10 : 5.8), 0);
+      out.push({type: 'line', silent: true, shape: {x1: x, y1: 7, x2: x + 16, y2: 7},
+                style: {stroke: colorOf(m), lineWidth: 1, lineDash: [4, 3]}},
+               {type: 'text', silent: true, x: x + 20, y: 1, style: {text: m.text, fill: T.ink2, font: '10px sans-serif'}});
+      x += 20 + w + 18;
+    }
+    return [{type: 'group', left: 46, top: 0, children: out}];
+  }
+  function panelOption(P, defs, T) {
+    const s0 = defs[0], many = defs.length > 1;
+    const dec = P.rebase ? 2 : s0.decimals, unit = P.rebase ? '%' : s0.unit;
+    const span = ts(s0.points[s0.points.length - 1][0]) - ts(s0.points[0][0]);
+    const key = P.mark || [];
+    const opt = base(T, {span, dec, unit, legend: many, right: many ? 14 : 60, zero: P.zero});
+    if (key.length) {                               // 图的顶部留出放参考线说明的地方
+      opt.grid.top = 28;
+      opt.graphic = markKey(T, key, () => T.pal[3]);
+    }
+    if (P.bars) {                                   // 时间轴上的柱子默认贴着网格的左右缘: 两端各留出半个月
+      opt.xAxis.min = v => v.min - 15 * DAY;
+      opt.xAxis.max = v => v.max + 15 * DAY;
+    }
+    opt.legend.data = defs.map(s => s.short);
+    opt.series = defs.map((s, i) => {
+      const color = T.pal[i];
+      const data = s.points.map(p => [ts(p[0]), P.rebase ? +((p[1] / s.points[0][1] - 1) * 100).toFixed(3) : p[1]]);
+      if (P.bars)
+        return {name: s.short, type: 'bar', data, barMaxWidth: 14,
+                itemStyle: {borderColor: T.surface, borderWidth: 1,          // 柱与柱之间留一道底色的缝
+                            color: P.diverging ? (p => (p.value[1] >= 0 ? T.red : color)) : color}};
+      const one = {name: s.short, type: 'line', data, showSymbol: false, connectNulls: true, z: 10 + i,
+                   step: (P.step || []).includes(s.code) ? 'end' : false,
+                   lineStyle: {width: 1.6, color}, itemStyle: {color}};
+      if (P.area) one.areaStyle = {opacity: 0.08, color};
+      // 单序列的图: 线的末端直接标出最新值(两条线以上的图靠图例 + 上方的文字)
+      if (!many) one.endLabel = {show: true, distance: 5, color: T.ink2, fontSize: 10, formatter: p => fmt(p.value[1], dec)};
+      return one;
+    });
+    const marks = (P.zero ? [{yAxis: 0, lineStyle: {type: 'solid', color: T.axis, width: 1}, label: {show: false}}] : [])
+      .concat(key.map(m => ({yAxis: m.y, lineStyle: {type: 'dashed', color: T.pal[3], width: 1}, label: {show: false}})));
+    if (marks.length)
+      opt.series[0].markLine = {silent: true, symbol: 'none', animation: false, data: marks};
+    return opt;
+  }
+    // 巴菲特指标: 全史都取回来, 图下方带缩放条; 默认窗口跟着页面的时间范围走。线的颜色按所在区间(80% / 100% 两条参考线)
+  function buffettOption(B, T, years) {
+    const pts = B.series.map(x => [ts(x.date), x.ratio]);
+    const last = pts[pts.length - 1][0];
+    const start = years ? Math.max(pts[0][0], yearsBefore(last, years)) : pts[0][0];
+    const opt = base(T, {span: last - start, dec: 1, unit: '%', legend: false, right: 96});
+    opt.grid = {left: 6, right: 96, top: 16, bottom: 62, containLabel: true};
+    // 纵轴至少到 100%: 离两条参考线多远一眼能看出来
+    opt.yAxis.min = v => Math.floor(Math.min(v.min, 70) / 10) * 10;
+    opt.yAxis.max = v => Math.ceil(Math.max(v.max, 100) / 10) * 10;
+    opt.visualMap = {show: false, dimension: 1, seriesIndex: 0,
+                     pieces: [{lte: 80, color: T.pal[0]}, {gt: 80, lte: 100, color: T.pal[3]},
+                              {gt: 100, color: T.pal[1]}]};
+    const key = [{y: 80, text: '80% 关注阈值', color: T.pal[3]}, {y: 100, text: '100% 严重高估', color: T.pal[1]}];
+    opt.graphic = markKey(T, key, m => m.color);
+    opt.dataZoom = [
+      {type: 'slider', height: 16, bottom: 10, startValue: start, endValue: last, brushSelect: false,
+       showDetail: false, borderColor: T.grid, backgroundColor: 'transparent',
+       fillerColor: 'rgba(128,128,128,0.12)', handleStyle: {color: T.axis, borderColor: T.axis},
+       moveHandleStyle: {color: T.axis}, textStyle: {color: T.muted, fontSize: 10},
+       dataBackground: {lineStyle: {color: T.axis, opacity: 0.7}, areaStyle: {color: T.grid, opacity: 0.7}},
+       selectedDataBackground: {lineStyle: {color: T.pal[0], opacity: 0.7}, areaStyle: {color: T.pal[0], opacity: 0.12}}},
+      {type: 'inside', startValue: start, endValue: last}];
+    // 线的末端直接写出「最新日期 数值」: 全景宽度上最后几天的差别看不出来, 刻度文字也落不到最后一天
+    opt.series = [{name: '总市值/GDP', type: 'line', data: pts, showSymbol: false, lineStyle: {width: 1.6},
+                   endLabel: {show: true, distance: 6, color: T.ink2, fontSize: 10,
+                              formatter: p => isoOf(p.value[0]).slice(5) + ' ' + fmt(p.value[1], 1) + '%'},
+                   markLine: {silent: true, symbol: 'none', animation: false,   // 说明在图的左上角(markKey), 线上不叠字
+                             data: key.map(m => ({yAxis: m.y, lineStyle: {type: 'dashed', color: m.color, width: 1},
+                                                  label: {show: false}}))}}];
+    return opt;
+  }
+  function buffettHead(B) {
+    if (!B.series || !B.series.length) return '暂无总市值数据(mv_total回补中)';
+    const L = B.latest || {}, mv = OV && OV.series.mv_total && OV.series.mv_total.latest;
+    let h = '最新 <b>' + esc(L.date) + '</b> · <b>' + fmt(L.ratio, 1) + '%</b>';
+    if (L.gdp_quarter) h += ' · 分母: ' + esc(L.gdp_quarter) + ' 滚动四季 GDP ' + fmt(L.gdp_ttm, 1) + ' 万亿';
+    else if (L.gdp_year) h += ' · 对比' + num(L.gdp_year) + '年 GDP(手填值)';
+    if (mv) h += ' · 总市值 ' + fmt(mv.value, 1) + ' 万亿';
+    if (L.pct_all != null) h += ' · 全史分位 ' + pctColor(L.pct_all, '<b>' + fmt(L.pct_all, 1) + '%</b>');
+    if (L.pct_5y != null) h += ' · 近5年 <b>' + fmt(L.pct_5y, 1) + '%</b>';
+    const last = B.series[B.series.length - 1].date;
+    const stale = last < isoOf(Date.now() - 4 * DAY);                    // 阈值 4 天(盖过周末); 与数据的日期同按本地日历算
+    if (stale) h += ' · <span style="color:var(--red)">数据至 ' + esc(last) + '(滞后)</span>';
+    return h;
+  }
+  function floatOption(d, T) {
     const H = d.hist || [], C = d.cur, F = d.future || [];
-    if (!H.length && !C) {
-      $('flState').textContent = '暂无解禁数据(回补中)';
-      $('chartFloat').style.display = 'none';
-      return;
-    }
-    const months = [...H.map(x => x.month), ...(C ? [C.month] : []),
-                    ...F.map(x => x.month)];
-    const actual = [...H.map(x => x.amount_yi), ...(C ? [C.done_yi] : [null]),
-                    ...F.map(() => null)];
-    const est = [...H.map(() => null), ...(C ? [C.plan_yi] : [null]),
-                 ...F.map(x => x.plan_yi)];
-    const curIdx = H.length;
-    const L = F.length ? F[F.length - 1] : C;
-    $('flState').innerHTML = (C ? `当月 ${esc(C.month)}: 已落地 <b>${C.done_yi}</b>亿`
-      + (C.plan_yi ? ` + 预计 <b>${C.plan_yi}</b>亿` : '') + ' · ' : '')
-      + (F.length ? `未来3月预计 ${F.map(x => x.plan_yi).join('/')}亿` : '');
-    const ch = echarts.init($('chartFloat'));
-    ch.setOption({
-      animation: false, backgroundColor: 'transparent',
-      grid: {left: 60, right: 20, top: 30, bottom: 46},
-      legend: {data: ['已发生(前收价)', '预计(最新价)'], textStyle: {fontSize: 11}},
-      tooltip: {trigger: 'axis',
-        formatter: (ps) => { const v = ps.filter(p => p.value != null)
-          .map(p => `${p.marker}${p.seriesName}: <b>${p.value}</b>亿`).join(' ');
-          return `${ps[0].axisValue}<br/>${v}`; }},
-      xAxis: {type: 'category', data: months, axisLabel: {color: '#898781',
-        formatter: (v, i) => (i === curIdx ? '▶' + v.slice(2) : v.slice(2))}},
-      yAxis: {type: 'value', name: '亿元', axisLabel: {color: '#898781'},
-              splitLine: {lineStyle: {color: '#eee'}}},
+    const months = [...H.map(x => x.month), ...(C ? [C.month] : []), ...F.map(x => x.month)];
+    const edge = {borderColor: T.surface, borderWidth: 1};       // 相接的两段之间留一道底色的缝
+    return {
+      animation: false, backgroundColor: 'transparent', textStyle: {fontFamily: 'inherit'},
+      grid: {left: 6, right: 16, top: 32, bottom: 4, containLabel: true},
+      legend: {top: 0, right: 0, icon: 'roundRect', itemWidth: 12, itemHeight: 3,
+               textStyle: {color: T.ink2, fontSize: 11}, data: ['已发生(前收价)', '预计(最新价)']},
+      tooltip: {trigger: 'axis', confine: true, backgroundColor: T.surface, borderColor: T.axis,
+                padding: [6, 10], textStyle: {color: T.ink, fontSize: 12},
+                formatter: ps => (ps[0] ? esc(ps[0].axisValue) : '') + '<br/>' + ps.filter(p => p.value != null)
+                  .map(p => p.marker + esc(p.seriesName) + ': <b>' + num(p.value) + '</b>亿').join('<br/>')},
+      xAxis: {type: 'category', data: months, axisLine: {lineStyle: {color: T.grid}}, axisTick: {show: false},
+              // 首尾两个月份的文字向图内对齐: 按默认居中会被图的左右缘裁掉
+              axisLabel: {color: T.muted, fontSize: 10, hideOverlap: true, alignMaxLabel: 'right', alignMinLabel: 'left',
+                          formatter: (v, i) => (C && i === H.length ? '▶' + v.slice(2) : v.slice(2))}},
+      yAxis: {type: 'value', name: '亿元', nameTextStyle: {color: T.muted, fontSize: 10},
+              axisLine: {show: false}, axisTick: {show: false},
+              axisLabel: {color: T.muted, fontSize: 10}, splitLine: {lineStyle: {color: T.grid, width: 1}}},
       series: [
-        {name: '已发生(前收价)', type: 'bar', stack: 'fl', data: actual,
-         barMaxWidth: 14, itemStyle: {color: '#2f5cd6'}},
-        {name: '预计(最新价)', type: 'bar', stack: 'fl', data: est,
-         barMaxWidth: 14, itemStyle: {color: '#eda100', opacity: 0.55}}],
-    });
-    window.addEventListener('resize', () => ch.resize());
-  } catch (e) { $('flState').textContent = e.message; }
-})();
+        {name: '已发生(前收价)', type: 'bar', stack: 'fl', data: [...H.map(x => x.amount_yi), ...(C ? [C.done_yi] : [null]), ...F.map(() => null)],
+         barMaxWidth: 14, itemStyle: Object.assign({color: T.pal[0]}, edge)},
+        {name: '预计(最新价)', type: 'bar', stack: 'fl', data: [...H.map(() => null), ...(C ? [C.plan_yi] : [null]), ...F.map(x => x.plan_yi)],
+         barMaxWidth: 14, itemStyle: Object.assign({color: T.pal[3], opacity: 0.55}, edge)}]
+    };
+  }
+  function floatHead(d) {
+    const H = d.hist || [], C = d.cur, F = d.future || [];
+    if (!H.length && !C) return '暂无解禁数据(回补中)';
+    return (C ? `当月 ${esc(C.month)}: 已落地 <b>${num(C.done_yi)}</b>亿` + (C.plan_yi ? ` + 预计 <b>${num(C.plan_yi)}</b>亿` : '') + ' · ' : '')
+         + (F.length ? '未来3月预计 ' + F.map(x => num(x.plan_yi)).join('/') + '亿' : '');
+  }
 
-// ── D1-18 M4: 巴菲特指标图 ──
-(async () => {
-  try {
-    const d = await api('/admin/api/macro/buffett');
-    if (!d.series || !d.series.length) {
-      $('bfState').textContent = '暂无总市值数据(mv_total回补中)';
-      $('chartBuffett').style.display = 'none';
+  // ── 状态与渲染 ──
+  let OV = null, BF = null, FL = null;
+  let YEARS = 5;               // 图上显示着的时间范围(年, 0 = 全部): 新范围的数据取到了才换, 所以它始终与高亮的按钮、巴菲特图的窗口一致
+  let REQ = 5;                 // 正在取 / 已经取到的时间范围 — 相同的不再发请求; 图上一份都没有、又取失败时置 null(哪个范围都能点)
+  let SEQ = 0;                 // 时间范围的请求序号: 连点两次时, 先发后到的响应作废
+  const ERR = {};              // 各接口的失败信息: overview = 图上这份数据没取到(还没有数据); range = 最近一次切换时间范围失败
+  const CH = {};                                  // 图的容器 id → ECharts 实例
+  function mount(id) {
+    if (CH[id]) { CH[id].dispose(); delete CH[id]; }
+    CH[id] = echarts.init($(id));
+    return CH[id];
+  }
+  function busy(on) {
+    document.querySelectorAll('.mchart').forEach(e => { e.style.opacity = on ? '0.45' : ''; });   // 重新取数时保留上一帧
+  }
+  function renderKpi() {
+    const S = (OV && OV.series) || {};
+    // 每张卡四行: 名称 / 最新值 / 变化(或分位) / 最新日期
+    const tile = (label, value, unit, delta, date, href) =>
+      '<a class="mkpi" href="' + href + '" title="' + esc(label) + '">'
+      + '<div class="mkpi-l">' + esc(label) + '</div>'
+      + '<div class="mkpi-v">' + value + (unit ? '<span class="mkpi-u">' + esc(unit) + '</span>' : '') + '</div>'
+      + '<div class="mkpi-d">' + delta + '</div><div class="mkpi-e">' + esc(date) + '</div></a>';
+    $('mcKpi').innerHTML = KPI.map(k => {
+      const href = '#' + k.tile;
+      if (k.id === 'buffett') {
+        const L = BF && BF.latest;
+        return L ? tile(k.label, pctColor(L.pct_all, fmt(L.ratio, 1)), '%',
+                        '全史分位 ' + pctColor(L.pct_all, fmt(L.pct_all, 1) + '%'), L.date, href)
+                 : tile(k.label, '--', '%', BF ? '暂无数据' : (ERR.buffett ? '加载失败' : '加载中…'), '', href);
+      }
+      const s = S[k.code], L = s && s.latest;
+      if (!L) return tile(k.label, '--', '', ERR.overview ? '加载失败' : (OV ? '暂无数据' : '加载中…'), '', href);
+      let v = fmt(L.value, s.decimals);
+      if (k.with && S[k.with] && S[k.with].latest) v += '<span class="mkpi-x">/</span>' + fmt(S[k.with].latest.value, S[k.with].decimals);
+      const delta = L.prev == null ? '首个数据点' : '<span class="' + (L.value >= L.prev ? 'mk-up' : 'mk-down') + '">'
+        + deltaText(s) + '</span> 较上期';
+      return tile(k.label, v, s.unit === 'pp' ? '' : s.unit, delta, L.date, href);
+    }).join('');
+  }
+  function renderPanel(P, T) {
+    const S = (OV && OV.series) || {};
+    const defs = P.codes.filter(c => S[c] && S[c].points.length).map(c => S[c]);
+    $('sub-' + P.id).innerHTML = subPanel(P, defs);
+    const id = 'ch-' + P.id;
+    if (CH[id]) { CH[id].dispose(); delete CH[id]; }
+    if (!defs.length) { $(id).style.display = 'none'; return; }
+    $(id).style.display = '';
+    mount(id).setOption(panelOption(P, defs, T), true);
+  }
+  function renderBuffett(T) {
+    const has = BF && BF.series && BF.series.length;
+    $('bfState').innerHTML = BF ? buffettHead(BF) : (ERR.buffett ? '加载失败: ' + esc(ERR.buffett) : '加载中…');
+    if (CH.chartBuffett) { CH.chartBuffett.dispose(); delete CH.chartBuffett; }
+    if (!has) { $('chartBuffett').style.display = 'none'; return; }
+    $('chartBuffett').style.display = '';
+    mount('chartBuffett').setOption(buffettOption(BF, T, YEARS), true);
+  }
+  function renderFloat(T) {
+    const has = FL && ((FL.hist || []).length || FL.cur);
+    $('flState').innerHTML = FL ? floatHead(FL) : (ERR.float ? '加载失败: ' + esc(ERR.float) : '加载中…');
+    if (CH.chartFloat) { CH.chartFloat.dispose(); delete CH.chartFloat; }
+    if (!has) { $('chartFloat').style.display = 'none'; return; }
+    $('chartFloat').style.display = '';
+    mount('chartFloat').setOption(floatOption(FL, T), true);
+  }
+  function markRange() {                           // 高亮的按钮跟着图上显示的范围走: 与数据同时换, 不单独先行
+    document.querySelectorAll('.mrange [data-years]').forEach(x => x.classList.toggle('active', +x.dataset.years === YEARS));
+  }
+  function stateText() {
+    if (!OV) {                                     // 总览还没回来, 或者取失败了: 不能一直停在「加载中…」
+      $('mcState').textContent = ERR.overview ? '总览加载失败: ' + ERR.overview + '(点时间范围重试)' : '宏观序列加载中…';
       return;
     }
-    const L = d.latest || {};
-    $('bfState').innerHTML = `最新 ${esc(L.date)} <b>${L.ratio}%</b>`
-      + (L.gdp_year ? ` · 对比${L.gdp_year}年GDP` : '')
-      + (L.pct_all != null ? ` · 全史分位 <b>${L.pct_all}%</b>` : '')
-      + (L.pct_5y != null ? ` · 近5年 <b>${L.pct_5y}%</b>` : '');
-    const ch = echarts.init($('chartBuffett'));
-    const lastDate = d.series[d.series.length - 1].date;
-    const stale = lastDate < new Date(Date.now() - 4 * 864e5).toISOString().slice(0, 10);
-    ch.setOption({
-      animation: false, backgroundColor: 'transparent',
-      grid: {left: 50, right: 20, top: 24, bottom: 46},
-      tooltip: {trigger: 'axis'},
-      graphic: stale ? [{type: 'text', right: 8, top: 4, silent: true,
-        style: {text: `数据至 ${lastDate}(滞后)`, fontSize: 10, fill: '#e67e22'}}] : [],
-      xAxis: {type: 'category', data: d.series.map(x => x.date),
-              axisLabel: {color: '#898781'}},
-      yAxis: {type: 'value', scale: true, name: '%',
-              axisLabel: {color: '#898781'},
-              splitLine: {lineStyle: {color: '#eee'}}},
-      series: [{name: '总市值/GDP', type: 'line',
-        data: d.series.map(x => x.ratio), showSymbol: false,
-        lineStyle: {width: 1.6, color: '#2f5cd6'}, itemStyle: {color: '#2f5cd6'},
-        areaStyle: {opacity: 0.05},
-        markLine: {silent: true, symbol: 'none',
-          label: {fontSize: 10, formatter: '{c}%'},
-          data: [{yAxis: 80, lineStyle: {type: 'dashed', color: '#e34448'},
-                  label: {color: '#e34448'}},
-                 {yAxis: 100, lineStyle: {type: 'dashed', color: '#d03b3b'},
-                  label: {color: '#d03b3b'}}]}}],
-    });
-    window.addEventListener('resize', () => ch.resize());
-  } catch (e) { $('bfState').textContent = e.message; }
+    const all = Object.values(OV.series);
+    const lastOf = f => all.filter(s => s.freq === f && s.latest).map(s => s.latest.date).sort().pop();
+    const empty = all.filter(s => !s.latest).map(s => s.short);
+    $('mcState').textContent = '日频数据至 ' + (lastOf('D') || '--') + ' · 月频至 ' + (lastOf('M') || '--').slice(0, 7)
+      + ' · 季度至 ' + (lastOf('Q') || '--').slice(0, 7) + ' · 共 ' + all.length + ' 条序列'
+      + (empty.length ? '(暂无数据: ' + empty.join('、') + ')' : '')
+      + ' · 月频 / 季频数据按所属期落在时间轴上, 不是发布日';
+    if (ERR.range) {                                // 切换时间范围失败: 图上还是上一次的数据, 写明是哪个范围、为什么
+      const name = y => (y ? y + '年' : '全部');
+      $('mcState').textContent += ' · 切换到' + name(ERR.range.to) + '失败(' + ERR.range.msg + '), 图上仍是'
+                                + name(YEARS) + '的数据, 再点一次重试';
+    }
+  }
+  function renderAll() {
+    const T = theme();
+    renderKpi();
+    renderBuffett(T);
+    PANELS.forEach(P => renderPanel(P, T));
+    renderFloat(T);
+  }
+  // 三个接口并行取, 谁先到谁先画: 总览和图表不等巴菲特指标 / 解禁那两个接口
+  async function loadOverview(years) {
+    REQ = years;
+    const seq = ++SEQ;
+    busy(true);
+    let data = null, why = '';
+    try { data = await api('/admin/api/macro/overview?years=' + years); }
+    catch (e) { why = e.message; }
+    if (seq !== SEQ) return;                        // 后面已经有新的一次请求: 这次的不要了(半透明状态由最后那一次来恢复)
+    if (data) {
+      OV = data; YEARS = years; REQ = years;
+      delete ERR.overview; delete ERR.range;
+      markRange();
+    } else {
+      REQ = OV ? YEARS : null;                      // 失败: YEARS 不动 — 高亮的按钮、巴菲特图的窗口与图上的数据仍是一致的
+      if (OV) {                                     // 已经有数据: 保留上一次的, 图一张不动(销毁重建会丢掉用户拖过的缩放, 还闪一下), 只在说明里写明
+        ERR.range = {to: years, msg: why};
+        busy(false);
+        stateText();
+        return;
+      }
+      ERR.overview = why;                           // 一份都没有: 各处写成「加载失败」
+    }
+    busy(false);
+    const T = theme();
+    stateText();
+    renderKpi();
+    PANELS.forEach(P => renderPanel(P, T));
+    renderBuffett(T);
+  }
+  function fetchOne(url, name) {
+    return api(url).then(d => d, e => { ERR[name] = e.message; return null; });
+  }
+  // 巴菲特指标、解禁各等各的: 一个接口慢或不回, 不挡另一个, 也不挡总览
+  fetchOne('/admin/api/macro/buffett', 'buffett').then(d => {
+    BF = d;
+    renderBuffett(theme());                        // 图 + 顶部那张「总市值/GDP」指标卡
+    renderKpi();
+  });
+  fetchOne('/admin/api/macro/float?hist=36&future=3', 'float').then(d => {
+    FL = d;
+    renderFloat(theme());
+  });
+
+  // ── 表格视图: 每张图右上角的「表」切到最近 10 期的数值 ──
+  function tableHtml(id) {
+    const S = (OV && OV.series) || {};
+    const cell = (s, d) => { const p = s.points.find(x => x[0] === d); return p ? fmt(p[1], s.decimals) : ''; };
+    let dates, codes, head;
+    if (id === 'buffett') {
+      if (!BF || !BF.series.length) return '<p class="hint">暂无数据</p>';
+      const rows = BF.series.slice(-10).reverse();
+      return '<table class="table"><tr><th>日期</th><th>总市值/GDP</th><th>总市值(万亿)</th></tr>'
+           + rows.map(x => '<tr><td class="hint">' + esc(x.date) + '</td><td>' + fmt(x.ratio, 1) + '%</td><td>' + fmt(x.mv_yi / 1e4, 2) + '</td></tr>').join('')
+           + '</table>';
+    }
+    const P = PANELS.find(p => p.id === id) || {tbl: [id]};
+    codes = (P.tbl || [id]).filter(c => S[c] && S[c].points.length);
+    if (!codes.length) return '<p class="hint">暂无数据</p>';
+    dates = [...new Set(codes.flatMap(c => S[c].points.map(p => p[0])))].sort().reverse().slice(0, 10);
+    return '<table class="table"><tr><th>日期</th>' + codes.map(c => '<th>' + esc(S[c].short) + '</th>').join('') + '</tr>'
+         + dates.map(d => '<tr><td class="hint">' + esc(d) + '</td>' + codes.map(c => '<td>' + cell(S[c], d) + '</td>').join('') + '</tr>').join('')
+         + '</table>';
+  }
+  document.querySelectorAll('[data-tbl]').forEach(b => b.onclick = () => {
+    const t = $('tbl-' + b.dataset.tbl);
+    if (!t) return;
+    if (t.style.display === 'none') { t.innerHTML = tableHtml(b.dataset.tbl); t.style.display = ''; }
+    else t.style.display = 'none';
+  });
+
+  // ── 时间范围: 一处切换, 下面所有图按同一范围出(巴菲特指标不动数据, 只动默认窗口) ──
+  document.querySelectorAll('.mrange [data-years]').forEach(b => b.onclick = () => {
+    const y = +b.dataset.years;
+    if (y === REQ) return;                          // 已经显示着这个范围, 或者正在取它
+    loadOverview(y);
+  });
+
+  window.addEventListener('resize', () => Object.values(CH).forEach(c => c && c.resize()));
+  // 主题切换(theme.js 只改 data-theme, 不重载页面): 图表的颜色是渲染时读的主题变量 → 全部重建
+  new MutationObserver(() => renderAll()).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
+
+  stateText();                                     // 总览没回来之前, 说明文字和下方那行先写明在加载
+  PANELS.forEach(P => { $('sub-' + P.id).textContent = '加载中…'; });
+  busy(true);
+  loadOverview(YEARS);                             // 三个接口并行取, 谁先到谁先画
 })();
 </script>
 {% endblock %}

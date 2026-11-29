@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """D1-18 M1/M2: 宏观事件库 — 建库播种/检索过滤/增删/批量导入/API/页面/备份注册"""
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -115,33 +117,47 @@ def test_macro_page_renders(server_app):
         assert marker in body, f"页面缺标记: {marker}"
 
 
-def test_macro_html_js_syntax():
-    """模板级语法门禁(Jinja表达式占位替换)"""
-    if not shutil.which("node"):
+def _inline_scripts(html):
+    """页面里全部内联脚本(不带 src 的 <script>)"""
+    return re.findall(r"<script>([\s\S]*?)</script>", html)
+
+
+def _node_parses(js):
+    """node 能不能解析这段脚本: 写临时文件再交给 node(经命令行参数传递有约 32767 字符的上限)"""
+    node = shutil.which("node")
+    if not node:
         pytest.skip("node 不可用")
-    html = (REPO / "server" / "templates" / "admin" / "macro.html").read_text(encoding="utf-8")
-    m = re.search(r"<script>([\s\S]*?)</script>", html)
-    assert m, "缺 script 块"
-    js = re.sub(r"\{\{.*?\}\}", "null", m.group(1))
-    r = subprocess.run([shutil.which("node"), "-e", "new Function(process.argv[1])", js],
-                       capture_output=True, text=True, timeout=60)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+        f.write(js)
+        name = f.name
+    try:
+        r = subprocess.run([node, "-e", 'new Function(require("fs").readFileSync(process.argv[1],"utf8"))', name],
+                           capture_output=True, text=True, timeout=60)
+    finally:
+        os.unlink(name)
     assert r.returncode == 0, f"JS 语法错误: {(r.stderr or '')[:400]}"
+
+
+def test_macro_html_js_syntax():
+    """模板级语法门禁(Jinja表达式占位替换)。页面有两段内联脚本(事件库 / AI 配置; 宏观图表), 每一段都要过"""
+    html = (REPO / "server" / "templates" / "admin" / "macro.html").read_text(encoding="utf-8")
+    blocks = _inline_scripts(html)
+    assert len(blocks) == 2
+    for block in blocks:
+        _node_parses(re.sub(r"\{\{.*?\}\}", "null", block))
     assert "{{ lv_json | safe }}" in html   # M1r注入必须|safe(自动转义致渲染页JS死块)
 
 
 def test_macro_rendered_js_parses(server_app):
     """M4实测教训: 渲染后的页面JS必须可解析 — 模板级门禁测不出Jinja
     自动转义(lv_json被转义成&#34;后整页script是语法死块, 巴菲特图/
-    事件列表全灭)。以真实渲染产物跑node。"""
-    if not shutil.which("node"):
-        pytest.skip("node 不可用")
+    事件列表全灭)。以真实渲染产物跑node, 两段内联脚本都跑。"""
     body = server_app["client"].get("/admin/macro").get_data(as_text=True)
-    m = re.search(r"<script>([\s\S]*?)</script>", body)
-    assert m, "渲染页缺 script"
-    assert "&#34;" not in m.group(1), "Jinja自动转义泄漏进JS"
-    r = subprocess.run([shutil.which("node"), "-e", "new Function(process.argv[1])", m.group(1)],
-                       capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, f"渲染后JS语法错误: {(r.stderr or '')[:400]}"
+    blocks = _inline_scripts(body)
+    assert len(blocks) == 2, "渲染页缺 script"
+    for block in blocks:
+        assert "&#34;" not in block, "Jinja自动转义泄漏进JS"
+        _node_parses(block)
 
 
 def test_macro_registered_in_backup():

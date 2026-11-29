@@ -11,12 +11,14 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "core"
 import sys as _sys                                    # noqa: E402
 if str(CORE) not in _sys.path:
     _sys.path.insert(0, str(CORE))
+import macro_defs as MD                              # noqa: E402  宏观序列的登记表(纯常量, 不拉起 pandas)
 MACRO_DB = CORE / "data" / "macro.db"
 
 LEVELS = {
@@ -346,7 +348,9 @@ def import_events(events: list, path=None) -> dict:
 
 # ── D1-18 M4: 巴菲特指标(总市值/GDP) ──
 # 中国年度GDP(万亿元, 手填编辑值 — 官方初步核算口径, 用户可按修订数调整;
-# 比值用"上一已完成年度", 2026年的日子用2025年值)
+# 比值用"上一已完成年度", 2026年的日子用2025年值)。
+# 宏观策略页改版后只作兜底: 分母优先用 macro_data 里的滚动 4 季 GDP(core/fetch_macro.py 每天维护),
+# 那张表还没有数据时才用这里
 GDP_ANNUAL = {
     2005: 18.7, 2006: 21.9, 2007: 27.0, 2008: 31.9, 2009: 34.9,
     2010: 41.2, 2011: 48.8, 2012: 54.0, 2013: 59.3, 2014: 64.4,
@@ -356,74 +360,51 @@ GDP_ANNUAL = {
 }
 
 
-_gdp_ttm_cache = {"day": None, "data": {}}
-
-
-def _load_gdp_ttm() -> dict:
-    """P4④: cn_gdp季度数据 → 滚动4季GDP(万亿元, TTM口径) — 比年度
-    手填更平滑(年内逐季更新而非隔年跳变); 按日缓存(季频数据变化极低);
-    不可得时回落GDP_ANNUAL"""
-    import time as _t
-    today = _t.strftime("%Y-%m-%d")
-    if _gdp_ttm_cache["day"] == today and _gdp_ttm_cache["data"]:
-        return _gdp_ttm_cache["data"]
-    try:
-        import sys as _s
-        if str(CORE) not in _s.path:
-            _s.path.insert(0, str(CORE))
-        import tushare_api as T
-        if not T.has_token():
-            return {}
-        df = T.call("cn_gdp", "quarter,gdp")
-        rows = sorted(df.itertuples(index=False), key=lambda r: r.quarter)
-        # P4④修正: cn_gdp是**累计值**(Q2=H1,Q3=9月,Q4=全年) — 先差分还原
-        # 单季, 再取最近4季之和=TTM; Q4值本身=年度GDP
-        ttm = {}
-        by_q = [(r.quarter, float(r.gdp)) for r in rows]
-        quarters = []          # (year, q, 单季值)
-        cum_map = {}           # (y, q) → 累计值(差分基准)
-        for qtr, cum in by_q:
-            y, q = int(qtr[:4]), int(qtr[5])
-            cum_map[(y, q)] = cum
-            if q == 1:
-                quarters.append((y, q, cum))
-            else:
-                prev = cum_map.get((y, q - 1))     # 上季**累计值** (非单季)
-                if prev is not None:
-                    quarters.append((y, q, cum - prev))
-        # 滚动4季TTM(单位亿元→万亿÷1e4)
-        window = []
-        for y, q, val in quarters:
-            window.append(val)
-            if len(window) > 4:
-                window.pop(0)
-            if len(window) == 4:
-                ttm[(y, q)] = round(sum(window) / 1e4, 2)
-        _gdp_ttm_cache.update(day=today, data=ttm)
-        return ttm
-    except Exception:                                     # noqa: BLE001
+def _load_gdp_ttm(path=None) -> dict:
+    """滚动 4 季 GDP(万亿元, 现价) {(年, 季): 值} — 读 macro.db 的 gdp_ttm 序列。
+    库不存在 / 表还没建 / 读不了都返回空(上层回落 GDP_ANNUAL)。只读库, 不调接口:
+    简报、行为因子和宏观策略页都会走到这里, 其中行为因子要对四千多天逐天取数。"""
+    p = Path(path or MACRO_DB)
+    if not p.exists():
         return {}
+    try:
+        con = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT date, value FROM macro_data WHERE code='gdp_ttm'").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    out = {}
+    for d, v in rows:
+        try:
+            out[(int(d[:4]), (int(d[5:7]) - 1) // 3 + 1)] = float(v)
+        except (ValueError, TypeError):
+            continue
+    return out
 
 
-def _gdp_ttm_for(date_iso: str) -> float | None:
-    """日期→最近已公布季度的TTM GDP(万亿); 无数据回落None(上层走GDP_ANNUAL)"""
-    ttm = _load_gdp_ttm()
+def _gdp_ttm_pick(date_iso: str, ttm=None):
+    """日期 → (截至那天已经公布的最近一个有数的季度, 它的滚动 GDP); 没有返回 (None, None)。
+
+    哪个季度算「已经公布」见 macro_defs.usable_gdp_quarter(公布月的 25 日起采用)。
+    那个季度库里还没有时往前找, 最多找 12 个季度(早年数据缺、或某一季的取数失败了)。"""
+    if ttm is None:
+        ttm = _load_gdp_ttm()
     if not ttm:
-        return None
-    y, m = int(date_iso[:4]), int(date_iso[5:7])
-    # 该日之前最近已公布的季度(GDP公布约滞后1季度)
-    if m <= 4:       # Q1-Q2: 用上年Q3(上年10月公布)
-        cand = [(y - 1, 3), (y - 1, 2), (y - 1, 1), (y - 1, 4)]
-    elif m <= 7:     # Q3: 用上年Q4(今年1月公布)
-        cand = [(y - 1, 4), (y - 1, 3), (y - 1, 2), (y - 1, 1)]
-    elif m <= 10:    # Q4: 用今年Q1(今年4月公布)
-        cand = [(y, 1), (y - 1, 4), (y - 1, 3), (y - 1, 2)]
-    else:            # Q4末: 用今年Q2(今年7月公布)
-        cand = [(y, 2), (y, 1), (y - 1, 4), (y - 1, 3)]
-    for yq in cand:
-        if yq in ttm:
-            return ttm[yq]
-    return None
+        return None, None
+    y, q = MD.usable_gdp_quarter(date_iso)
+    k = y * 4 + (q - 1)                        # 季度的序号(相邻季度相差 1)
+    for i in range(12):
+        cand = ((k - i) // 4, (k - i) % 4 + 1)
+        if cand in ttm:
+            return cand, ttm[cand]
+    return None, None
+
+
+def _gdp_ttm_for(date_iso: str, ttm=None) -> float | None:
+    """日期 → 截至那天已经公布的最近一个季度的滚动 GDP(万亿); 没有返回 None(上层回落 GDP_ANNUAL)"""
+    return _gdp_ttm_pick(date_iso, ttm)[1]
 
 
 def _gdp_for(year: int) -> float | None:
@@ -432,9 +413,11 @@ def _gdp_for(year: int) -> float | None:
     return GDP_ANNUAL[max(ys)] if ys else None
 
 
-def buffett(path_sentiment=None) -> dict:
-    """总市值/GDP(巴菲特指标): mkt_val_daily.mv_total(亿) ÷ 上年GDP(万亿)×100%。
-    返回 series + 最新值的全史/近5年分位; 数据缺失→空series(页面隐藏)。"""
+def buffett(path_sentiment=None, path_macro=None) -> dict:
+    """总市值/GDP(巴菲特指标): mkt_val_daily.mv_total(亿) ÷ GDP(万亿)×100%。
+    分母: 截至该日已公布的最近一个季度的滚动 4 季 GDP(macro.db, 更新链维护); 库里没有时回落上一年度手填值。
+    返回 series + 最新值的全史/近5年分位; 数据缺失→空series(页面隐藏)。
+    简报(core/briefing.py)与行为因子(core/behavior.py)也在用, 输出结构不要改。"""
     import bisect
     import sqlite3 as sq
     from datetime import date as _d, timedelta as _td
@@ -449,9 +432,10 @@ def buffett(path_sentiment=None) -> dict:
         return {"series": [], "latest": None}
     finally:
         con.close()
+    ttm = _load_gdp_ttm(path_macro)
     series = []
     for d, mv in rows:
-        g = _gdp_ttm_for(d) or _gdp_for(int(d[:4]) - 1)  # P4④: TTM优先, 年度兜底
+        g = _gdp_ttm_for(d, ttm) or _gdp_for(int(d[:4]) - 1)  # 滚动四季优先, 年度兜底
         if not g:
             continue
         series.append({"date": d, "mv_yi": mv, "gdp_year": int(d[:4]) - 1,
@@ -464,9 +448,12 @@ def buffett(path_sentiment=None) -> dict:
         r5 = [x["ratio"] for x in series if x["date"] >= cut]
         rs = sorted(ratios)                     # bisect需有序(序列按日期非按值)
         rs5 = sorted(r5)
+        yq, g = _gdp_ttm_pick(last["date"], ttm)
         latest = {**last,
                   "pct_all": round(bisect.bisect_right(rs, last["ratio"]) / len(rs) * 100, 1),
-                  "pct_5y": round(bisect.bisect_right(rs5, last["ratio"]) / len(rs5) * 100, 1) if rs5 else None}
+                  "pct_5y": round(bisect.bisect_right(rs5, last["ratio"]) / len(rs5) * 100, 1) if rs5 else None,
+                  # 分母是哪个口径: 滚动四季 GDP(哪一季度)还是手填的年度值 — 页面标题里写明
+                  "gdp_ttm": g, "gdp_quarter": "%dQ%d" % yq if yq else None}
     return {"series": series, "latest": latest}
 
 
@@ -536,3 +523,135 @@ def float_overview(hist_n: int = 36, future_n: int = 3) -> dict:
         return {"hist": [], "cur": None, "future": [], "latest_day": None}
     finally:
         con.close()
+
+
+# ── 宏观策略页: 宏观总览 ──
+# 页面一次取齐全部序列, 每条序列是「日期 + 数值」的点, 页面同一套画法。三类:
+#   macro_data 里的(登记表 macro_defs.SERIES) + 行情库的全A估值(下面) + 由前两者现算的派生序列(再下面)
+class _Extra(NamedTuple):
+    """登记表之外的序列: 名称 / 短名 / 单位 / 小数位 / 频率 / 怎么来"""
+    name: str
+    short: str
+    unit: str
+    decimals: int
+    freq: str
+    how: tuple = ()
+
+
+_VAL_COLS = {                                      # 行情库 mkt_val_daily 的列: how = (列名, 换算系数)
+    "pe_all": _Extra("全A市盈率 PE(TTM)", "全A PE", "倍", 2, MD.D, ("alla_pe", 1)),
+    "pb_all": _Extra("全A市净率 PB", "全A PB", "倍", 2, MD.D, ("alla_pb", 1)),
+    "pe300": _Extra("沪深300市盈率 PE(TTM)", "沪深300 PE", "倍", 2, MD.D, ("pe300", 1)),
+    "mv_total": _Extra("全A总市值", "全A总市值", "万亿元", 2, MD.D, ("mv_total", 1e-4)),   # 库里是亿元
+}
+_DERIVED = {                                       # 派生序列(_derive): 月频的同比、剪刀差不要标成日频 —
+    "spread10y": _Extra("中美10年期国债利差(中国 − 美国)", "中美利差", "%", 2, MD.D, ("sub", "cn10y", "us10y")),
+    "us_term": _Extra("美国国债期限利差(10年 − 2年)", "美债10Y−2Y", "%", 2, MD.D, ("sub", "us10y", "us2y")),
+    "erp": _Extra("股债利差(全A盈利收益率 − 中国10年期国债收益率)", "股债利差", "%", 2, MD.D, ("erp",)),
+    "m1_m2": _Extra("M1 − M2 同比剪刀差", "M1−M2", "pp", 1, MD.M, ("sub", "m1_yoy", "m2_yoy")),
+    "sf_stock_yoy": _Extra("社融存量同比", "社融存量同比", "%", 1, MD.M, ("yoy", "sf_stock")),
+}                                                  # 页面按频率决定「变化」说成基点还是百分点
+OVERVIEW_YEARS = (3, 5, 10, 0)                     # 总览可选的时间范围; 0 = 全部
+
+
+def _ro(path):
+    """只读连接; 文件不存在返回 None"""
+    p = Path(path)
+    return sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True) if p.exists() else None
+
+
+def _macro_series(path_macro=None) -> dict:
+    """macro_data 全表 → {序列: [(日期, 值)] 按日期升序}; 库不存在 / 表还没建返回空"""
+    con = _ro(path_macro or MACRO_DB)
+    if con is None:
+        return {}
+    try:
+        rows = con.execute("SELECT code, date, value FROM macro_data ORDER BY code, date").fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return _group(rows)
+
+
+def _group(rows) -> dict:
+    out = {}
+    for code, d, v in rows:
+        out.setdefault(code, []).append((d, v))
+    return out
+
+
+def _mval_series(col: str, scale: float = 1.0, path_sentiment=None) -> list:
+    """行情库 mkt_val_daily 的一列 → [(日期, 值 × scale)]; 库 / 表不存在返回空"""
+    con = _ro(path_sentiment or (CORE / "data" / "sentiment.db"))
+    if con is None:
+        return []
+    try:
+        return [(d, v * scale) for d, v in con.execute(
+            f"SELECT date, {col} FROM mkt_val_daily WHERE {col} IS NOT NULL ORDER BY date")]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def _derive(spec: tuple, data: dict) -> list:
+    """派生序列(先在全部历史上算, 再由调用方截窗口):
+    sub = 两条序列在同一天(月)的差; erp = 100 / 全A PE − 中国10年期国债; yoy = 月频序列比去年同月"""
+    if spec[0] == "sub":
+        b = dict(data.get(spec[2]) or [])
+        return [(d, round(v - b[d], 4)) for d, v in (data.get(spec[1]) or []) if d in b]
+    if spec[0] == "erp":
+        rates = dict(data.get("cn10y") or [])
+        return [(d, round(100.0 / v - rates[d], 4)) for d, v in (data.get("pe_all") or []) if v and v > 0 and d in rates]
+    by_m = {d[:7]: v for d, v in (data.get(spec[1]) or [])}
+    out = []
+    for d, v in (data.get(spec[1]) or []):
+        p = by_m.get(f"{int(d[:4]) - 1}{d[4:7]}")
+        if p:
+            out.append((d, round((v / p - 1) * 100, 2)))
+    return out
+
+
+def _pct_rank(values, v):
+    """v 在 values 里「小于等于它的占比」(0 ~ 100, 一位小数); 没有样本返回 None"""
+    if not values:
+        return None
+    return round(sum(1 for x in values if x <= v) / len(values) * 100, 1)
+
+
+def overview(years: int = 5, path_macro=None, path_sentiment=None, today: str | None = None) -> dict:
+    """宏观总览(宏观策略页一次取齐) → {years, today, series: {code: {名称, 单位, 频率, 来源, points, latest, n}}}。
+
+    years: 3 / 5 / 10 / 0(全部)。points 是窗口内的 [[日期, 值]]; latest 带上一期的值与日期、全史与近 5 年分位
+    (分位在全部历史上算, 与巴菲特指标的口径一致: 当前值在观测值里「小于等于它的占比」, 近 5 年以最新一期为基准
+    往前 1826 天)。库里没有的序列也返回(points 空、latest 为 None), 页面据此显示「暂无数据」。"""
+    from datetime import date as _date, timedelta as _td
+    years = int(years or 0)
+    today = today or time.strftime("%Y-%m-%d")
+    cut = None if not years else (
+        _date.fromisoformat(today) - _td(days=round(years * 365.25))).isoformat()
+    data = _macro_series(path_macro)
+    for code, x in _VAL_COLS.items():
+        data[code] = _mval_series(x.how[0], x.how[1], path_sentiment)
+    for code, x in _DERIVED.items():
+        data[code] = _derive(x.how, data)
+    out = {}
+    for code in list(MD.SERIES) + list(_VAL_COLS) + list(_DERIVED):
+        pts = data.get(code) or []
+        s = MD.SERIES.get(code)
+        x = s or _VAL_COLS.get(code) or _DERIVED[code]
+        latest = None
+        if pts:
+            cut5 = (_date.fromisoformat(pts[-1][0]) - _td(days=1826)).isoformat()
+            latest = {"date": pts[-1][0], "value": pts[-1][1],
+                      "prev": pts[-2][1] if len(pts) > 1 else None,
+                      "prev_date": pts[-2][0] if len(pts) > 1 else None,
+                      "pct_all": _pct_rank([v for _dt, v in pts], pts[-1][1]),
+                      "pct_5y": _pct_rank([v for dt, v in pts if dt >= cut5], pts[-1][1])}
+        out[code] = {"code": code, "name": x.name, "short": x.short, "unit": x.unit,
+                     "decimals": x.decimals, "freq": x.freq,
+                     "source": x.source if s else ("行情库" if code in _VAL_COLS else "本系统计算"),
+                     "n": len(pts), "latest": latest,
+                     "points": [[d, round(v, 6)] for d, v in pts if cut is None or d >= cut]}
+    return {"years": years, "today": today, "series": out}

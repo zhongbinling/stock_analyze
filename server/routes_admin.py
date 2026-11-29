@@ -975,6 +975,17 @@ def api_macro_buffett():
     return jsonify(macro.buffett())
 
 
+@bp_admin.get("/api/macro/overview")
+@require_level(7)
+def api_macro_overview():
+    """宏观策略页: 总览用的全部序列(时间窗口内的点 + 最新值 / 上一期 / 分位)"""
+    from server import macro
+    years = request.args.get("years", "5")
+    if years not in tuple(str(y) for y in macro.OVERVIEW_YEARS):
+        return jsonify({"msg": "years 应为 3 / 5 / 10 / 0(全部)"}), 400
+    return jsonify(macro.overview(int(years)))
+
+
 @bp_admin.get("/api/macro/float")
 @require_level(7)
 def api_macro_float():

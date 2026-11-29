@@ -12,6 +12,7 @@ import json
 import sqlite3
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -844,10 +845,11 @@ def backfill_sector_history(start="20120101"):
 # ---------------------------------------------------------------- D1-2: 统一补全入口
 
 # 数据集 → 额外pre快照资产(修复写入非sentiment.db的库时, 该库也要有回滚保护)
-_PRE_BACKFILL_ASSETS = {"stock_daily": ("stock",), "stock_hist": ("stock",)}
+_PRE_BACKFILL_ASSETS = {"stock_daily": ("stock",), "stock_hist": ("stock",), "macro_hist": ("macro",)}
 
-# dataset: (标签, [(表, 计数列None=全行, 日期列)], 执行函数(start), 默认起始日)
+# dataset: (标签, [(表, 计数列None=全行, 日期列[, 库别名])], 执行函数(start), 默认起始日)
 # 增量度量=执行前后按日计数差集, 不改既有回补函数内部; 重复执行幂等(函数自身跳过已有日期)
+# 目标的第 4 个元素是库别名: macro = macro.db(宏观策略页的宏观序列); 不写 = 行情库 sentiment.db
 BACKFILLS = {
     "zt_est": ("涨停家数·估算回补(2012-2019)", [("mood_raw", "zt_count", "date")],
                lambda start: backfill_zt_est(start), "20120101"),
@@ -911,6 +913,11 @@ BACKFILLS = {
     "float_hist": ("月度解禁·share_float回补(2006起, 公告月拉取解禁月分桶)",
                    [("float_month", None, "month")],
                    lambda start: __import__("fetch_float").run(start), "20060101"),
+    # 宏观策略页: 利率 / 汇率 / 货币 / 物价 / 景气度 / GDP / 海外市场 — 存在 macro.db 的 macro_data, 不进评分。
+    # 计数也在 macro.db 里做(第 4 个元素 macro); 更新链每天日增, 这里是全量重拉
+    "macro_hist": ("宏观数据·利率/汇率/货币/物价/景气/GDP/海外(2005起, tushare+东财)",
+                   [("macro_data", None, "date", "macro")],
+                   lambda start: __import__("fetch_macro").backfill(start), "20050101"),
     "sw_breadth": ("板块涨跌家数·SW层级(2005起)", [("sw_breadth", None, "date")],
                    lambda start: backfill_sw_breadth(start), "20050101"),
     "sw_pool": ("涨停结构·SW层级(2005起, 含全市场段)", [("sw_pool", None, "date"),
@@ -934,10 +941,29 @@ def _count_by_date(conn, table, col, date_col) -> dict:
         return {}                    # 表未建(首次补全, fn执行时才建表) → 视为空
 
 
+def _count_targets(targets: dict) -> dict:
+    """各目标当前的按日行数 {key: {日期: 行数}}。
+
+    targets: {key: (表, 计数列, 日期列[, 库别名])}; 库别名 macro = macro.db(宏观策略页的宏观序列), 不写 = 行情库。
+    取完数连接全部关掉: 补全函数跑起来之后手里不能留着连接。"""
+    out, conns = {}, {}
+    try:
+        for key, target in targets.items():
+            alias = target[3] if len(target) > 3 else ""
+            if alias not in conns:
+                conns[alias] = (__import__("fetch_macro").connect() if alias == "macro" else connect())
+            out[key] = _count_by_date(conns[alias], *target[:3])
+    finally:
+        for c in conns.values():
+            c.close()
+    return out
+
+
 def run_backfill(dataset, start=None) -> dict:
     """统一补全: 前置快照 → 执行 → 逐日增量度量 → 结构化结果(服务端落 data_backfill_log)
 
     start 省略时用该数据集的默认起始日(zt_est 2012/breadth 2018/zt_ts 2020)。
+    目标全在别的库里的数据集(宏观序列)只给那个库留快照, 不为一份数据都没变的行情库做 1.4GB 的快照。
     """
     t0 = time.time()
     spec = BACKFILLS.get(dataset)
@@ -947,23 +973,16 @@ def run_backfill(dataset, start=None) -> dict:
                 "scanned": 0, "date_from": None, "date_to": None, "duration_s": 0}
     label, targets, fn, def_start = spec
     iso_start = norm_date(start or def_start)
+    outside = [len(t) > 3 for t in targets]
+    assets = ([] if targets and all(outside) else ["sentiment"])
     try:
         from backup import snapshot
-        snapshot("sentiment", "pre-backfill")
-        # 修复目标库不止sentiment的数据集补对应pre快照(stock.db等)
-        for extra in _PRE_BACKFILL_ASSETS.get(dataset, ()):
-            snapshot(extra, "pre-backfill")
+        for asset in assets + list(_PRE_BACKFILL_ASSETS.get(dataset, ())):
+            snapshot(asset, "pre-backfill")
     except Exception as e:  # noqa: BLE001
         print(f"[backfill] pre-backfill快照失败(继续): {e}")
-    conn = connect()
-    try:
-        # D1-19 P4a: pre 按 (表,列,日期列) 元组做 key — dc_daily 两个 target
-        # 同表(sector_daily close/up_count), 按表名做 key 会后者覆盖前者,
-        # 而涨跌列2018年起全空 → 幂等 upsert 被计成"新增全史100万行"
-        pre = {(t, c, dcol): _count_by_date(conn, t, c, dcol)
-               for t, c, dcol in targets}
-    finally:
-        conn.close()
+    keys = {(t[0], t[1], t[2]): t for t in targets}
+    pre = _count_targets(keys)
     err = None
     try:
         ret = fn(ymd(iso_start))
@@ -972,33 +991,39 @@ def run_backfill(dataset, start=None) -> dict:
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
         print(f"[backfill] ✗ 执行异常: {err}")
-    conn = connect()
-    try:
-        per_day = {}
-        horizon = None
-        for t, c, dcol in targets:
-            post = _count_by_date(conn, t, c, dcol)
-            if post:
-                mx = max(post)
-                horizon = mx if horizon is None or mx > horizon else horizon
-            for d, n in post.items():
-                delta = n - pre[(t, c, dcol)].get(d, 0)
-                if delta > 0:
-                    per_day[d] = per_day.get(d, 0) + delta
-        # D1-19 P4b: 扫描日数 = [start, min(数据末日, 今天)]内交易日(回补实际
-        # 走过的窗口, 与"新增日"分离 — 幂等空跑不再被误读为补了全史;
-        # today上限: calendar类target数据末日是2027(未来日历日不计入扫描)
-        scanned = 0
-        if horizon:
-            try:
-                cap = min(horizon, time.strftime("%Y-%m-%d"))
-                tds = trading_dates(conn, load_cfg()["index"]["primary"],
-                                    start=iso_start)
+    post = _count_targets(keys)
+    per_day = {}
+    horizon = None
+    for key, target in keys.items():
+        counts = post.get(key) or {}
+        if counts:
+            mx = max(counts)
+            horizon = mx if horizon is None or mx > horizon else horizon
+        for d, n in counts.items():
+            delta = n - pre.get(key, {}).get(d, 0)
+            if delta > 0:
+                per_day[d] = per_day.get(d, 0) + delta
+    # D1-19 P4b: 扫描日数 = [start, min(数据末日, 今天)]内交易日(回补实际
+    # 走过的窗口, 与"新增日"分离 — 幂等空跑不再被误读为补了全史;
+    # today上限: calendar类target数据末日是2027(未来日历日不计入扫描)
+    # 目标不在行情库里的数据集(宏观序列)不走 A 股交易日历: 同一段窗口按自然日数算。算不出来一律记 0
+    # (形似日期的非法起点, 如月 13 — 那时补全已经跑完, 回执不能因为一个说明性的数字而丢)
+    scanned = 0
+    if horizon:
+        conn = None
+        try:
+            cap = min(horizon, time.strftime("%Y-%m-%d"))
+            if targets and all(outside):
+                scanned = max(0, (date.fromisoformat(cap) - date.fromisoformat(iso_start)).days + 1)
+            else:
+                conn = connect()
+                tds = trading_dates(conn, load_cfg()["index"]["primary"], start=iso_start)
                 scanned = sum(1 for d in tds if d <= cap)
-            except Exception:  # noqa: BLE001
-                scanned = 0
-    finally:
-        conn.close()
+        except Exception:  # noqa: BLE001
+            scanned = 0
+        finally:
+            if conn is not None:
+                conn.close()
     days = [{"date": d, "rows": n} for d, n in sorted(per_day.items())]
     return {"dataset": dataset, "label": label,
             "status": "fail" if err else "ok",
@@ -1073,6 +1098,11 @@ def main():
         fetch_float.refresh()
     except Exception as e:  # noqa: BLE001
         print(f"[float] 挂载异常(跳过): {type(e).__name__}: {e}")
+    try:                                  # 宏观策略页: 利率 / 汇率 / 货币 / 物价 / 景气度 / GDP / 海外市场(不进评分)
+        import fetch_macro                # 日增约 17 次取数; 单个数据源失败只记日志(见它自己打的 [macro] 那一行)
+        fetch_macro.refresh()
+    except Exception as e:  # noqa: BLE001
+        print(f"[macro] 挂载异常(跳过): {type(e).__name__}: {e}")
     try:                                  # C1: ETF份额日增(净流入/流出数据源)
         import fetch_etf_flow
         fetch_etf_flow.refresh()

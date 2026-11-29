@@ -451,7 +451,7 @@ def task_update(append):
     return _run_steps(append, [
         ("抓取", ["fetch_daily.py"],
          ("index", "index_extra", "board_daily", "board_margin", "index_breadth",
-          "mood", "sector_daily")),
+          "mood", "sector_daily", "macro")),
         ("大盘评分", ["score.py"], ("sentiment",)),
         _INDEX_SCORE,
         ("板块温度", ["sector.py", "calc"], ("bk", "sw1", "sw2")),
@@ -782,8 +782,9 @@ BACKFILL_DATASETS = _LazySpecMap(0)      # dataset → 标签(路由校验/任�
 # 让 zt_est(2012-2019)/breadth(2018起) 静默漏掉目标区间
 BACKFILL_DEFAULT_START = _LazySpecMap(3)  # dataset → 默认YYYYMMDD
 
-# 补全之后不连带重算评分的数据集: 它们不是评分的输入(MI-4: 板块两融余额、指数成分股快照、成分股广度, 只作情绪图副图)
-NO_RECALC_DATASETS = {"board_margin", "index_weight", "index_breadth"}
+# 补全之后不连带重算评分的数据集: 它们不是评分的输入(MI-4: 板块两融余额、指数成分股快照、成分股广度, 只作情绪图副图;
+# 宏观策略页的宏观序列同样不进评分)
+NO_RECALC_DATASETS = {"board_margin", "index_weight", "index_breadth", "macro_hist"}
 
 
 def task_backfill(dataset: str, start: str, trigger: str = "manual",

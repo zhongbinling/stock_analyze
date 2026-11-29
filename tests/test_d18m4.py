@@ -121,13 +121,12 @@ def test_gdp_and_buffett(tmp_path, monkeypatch):
                    ("2026-10-27", 1100000.0)])            # 110万亿 → 78.6%
     c.commit()
     c.close()
-    r = MC.buffett(path_sentiment=db)
-    assert len(r["series"]) == 3
-    # P4④: TTM口径微调比值(年度=71.4, TTM≈72) — 验证量级而非硬值
-    assert 60 < r["series"][0]["ratio"] < 85
+    # 宏观库里没有滚动四季 GDP(macro.db 还没回补): 分母回落手填的上一年度值
+    r = MC.buffett(path_sentiment=db, path_macro=tmp_path / "none.db")
+    assert [x["ratio"] for x in r["series"]] == [71.4, 89.3, 78.6]
     assert r["series"][0]["gdp_year"] == 2025
     L = r["latest"]
-    assert 60 < L["ratio"] < 90   # P4④: TTM口径微调(年度=78.6, TTM≈77.6)
+    assert L["ratio"] == 78.6 and L["gdp_quarter"] is None and L["gdp_ttm"] is None
     assert L["pct_all"] == 66.7                            # 110万 > 100万 → 2/3
 
 
@@ -146,7 +145,7 @@ def test_api_buffett_empty(server_app):
 def test_page_buffett_wired():
     html = (REPO / "server" / "templates" / "admin" / "macro.html").read_text(encoding="utf-8")
     for marker in ("chartBuffett", "echarts.min.js", "api/macro/buffett",
-                   "巴菲特指标", "yAxis: 80", "yAxis: 100", "bfState"):
+                   "巴菲特指标", "y: 80", "y: 100", "bfState"):       # 80% / 100% 两条参考线
         assert marker in html, f"缺接线: {marker}"
 
 
@@ -154,4 +153,6 @@ def test_buffett_stale_badge():
     """巴菲特图数据滞后角标(>4天显示橙色提示 — 用户'只到11-4'类反馈自诊断)"""
     html = (REPO / "server" / "templates" / "admin" / "macro.html").read_text(encoding="utf-8")
     assert "数据至" in html and "滞后" in html
-    assert "4 * 864e5" in html                    # 阈值4天(覆盖周末不误报)
+    # 阈值 4 天(盖过周末), 与数据的日期同按本地日历算(不用 toISOString 的 UTC 日期: 北京时间 0 ~ 8 点会差一天);
+    # 滞不滞后的行为由 tests/macro_page_behavior.js 里「(滞后)」那条用例验, 这里只锚住阈值和写法
+    assert "const stale = last < isoOf(Date.now() - 4 * DAY);" in html
