@@ -852,6 +852,11 @@ async function newsWait(posted, seq) {
           if ($('newsMsg').textContent !== hint) $('newsMsg').textContent = hint;
           continue;
         }
+        if (t === 'unrecorded') {                 // 跑完了, 但结果没能记进任务表(收尾落库失败): 别说它「没有跑」
+          newsRender(d);
+          $('newsMsg').textContent = '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状';
+          return;
+        }
         if (t !== 'done' && t !== 'fail') {          // 这个序号既不在排队也没跑过: 多半是服务重启过, 排队的任务丢了
           $('newsMsg').textContent = '✗ 这次入队的任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
           return;

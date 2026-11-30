@@ -406,7 +406,7 @@ def pull_flash(src: str, path=None, since=None) -> dict:
             if chase and not reached:
                 out["error"] = "接口没有回翻页用的游标(data.sortEnd)"
             break
-        if not chase or reached or not got or nxt == key:   # 不往前翻 / 接上了 / 接口没有更早的了 / 不认游标(回的还是同一页)
+        if not chase or reached or not got or not nxt or nxt == key:   # 不往前翻 / 接上了 / 接口没有更早的了 / 到头了(空游标, 不论第几页) / 不认游标(回的还是同一页)
             break
         key = nxt
     out["joined"] = out["error"] is None and (reached or not chase)

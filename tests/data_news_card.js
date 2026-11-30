@@ -174,6 +174,7 @@ const WAITING = '⏳ 同一个任务正在运行; 结束后这里的数字会自
 const GAVE_UP = '⏳ 还在排队或运行; 结束后点页面上的「刷新」';
 const DONE = '✓ 拉取完成, 数字已刷新', FAILED = '✗ 这次拉取没有全部成功, 原因见下面';
 const LOST = '✗ 这次入队的任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
+const UNRECORDED = '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状';
 const NO_SEQ = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
 
 let n = 0, bad = 0;
@@ -436,6 +437,15 @@ function test(name, fn) { out.push((async () => {
     flag.done = true;
     await P.until(() => msg(P) === DONE, '这次的结果', 8000);
     assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
+  test('任务跑完了, 但结果没能记进任务表(收尾落库失败): 如实说、把卡片换成库里的现状 — 不说「没有跑」, 也不叫用户再点一次', async () => {
+    const P = open({stats: [BEFORE(), withTicket(AFTER(), 'unrecorded')]});
+    await P.settle();
+    await P.click();
+    await P.until(() => msg(P).startsWith('⚠') || P.els.btnNewsInc.disabled === false, '这次的结论', 8000);
+    assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources) && P.nStats() === 2, `卡片要是库里的现状: ${card(P)}`);
   });
 
   test('服务重启过(排队的任务是内存里的, 丢了): 下一次查询就如实说「没有跑」, 请再点一次 — 不干等 15 分钟', async () => {

@@ -305,11 +305,14 @@ def test_failure_while_paging_keeps_what_was_fetched_and_flags_the_gap(db, monke
 
 
 def test_a_cursor_that_does_not_advance_stops_the_paging(db, monkeypatch, chase):
-    """接口不认游标(回的还是同一页): 不能拿同一个游标一直请求下去"""
+    """接口不认游标(带着游标去要下一页, 回的还是同一个游标、同一页): 不能拿同一个游标一直请求下去。
+    (第一页就回空游标是另一回事 —「到头了」, 见 test_em_cursor_is_only_needed_when_paging)"""
     _seed(db, FN.SRC_EM, ["2026-11-27 16:39:52"])
-    get = _fake_get(monkeypatch, _EM_URL={"": _em([("2026-11-28 22:01:00", "a", "")], "")})
-    r = FN.pull_flash(FN.SRC_EM, db)
-    assert r["pages"] == 1 and r["joined"] is False and len(get.calls) == 1 and r["added"] == 1
+    same = _em([("2026-11-28 22:01:00", "a", ""), ("2026-11-28 07:57:21", "b", "")], "游标1")
+    get = _fake_get(monkeypatch, _EM_URL={"": same, "游标1": same})
+    r = FN.pull_flash(FN.SRC_EM, db)                      # 要往前翻(CATCH_UP 已打开), 而且一直接不上
+    assert [p["sortEnd"] for _u, p in get.calls] == ["", "游标1"], "第二次请求带上了游标, 回的还是它: 到此为止"
+    assert (r["pages"], r["joined"], r["error"], r["added"]) == (2, False, None, 2), r
 
 
 def test_page_sizes_when_paging(db, monkeypatch, chase):
@@ -550,6 +553,19 @@ def test_em_cursor_is_only_needed_when_paging(db, monkeypatch):
         res = FN.pull_flash(FN.SRC_EM, db, since="2026-11-29 00:00:00")
         assert (res["pages"], res["added"], res["error"]) == (1, 1, None), (extra, res)
         assert len(get.calls) == 1, f"{extra}: 空的游标是「到头了」, 不能拿它当游标再去翻一页"
+
+
+def test_em_end_of_feed_cursor_stops_the_paging_on_any_page(db, monkeypatch):
+    """东财回「到头了」的游标(0 / 空 / null): 不管翻到第几页都到此为止。只在第一页认它的话, 第二页起的空游标会被当成
+    「再从第一页取」, 第一页 / 第二页来回请求到页数上限(第五轮评审用探针抓到: 10 次请求, 本该 2 次)"""
+    for end in (0, None, ""):
+        get = _fake_get(monkeypatch, _EM_URL={
+            "": _em([("2026-11-28 22:01:00", "a", ""), ("2026-11-28 07:57:21", "b", "")], "游标1"),
+            "游标1": {"data": {"fastNewsList": [{"title": "c", "summary": "", "showTime": "2026-11-27 16:00:00",
+                                                 "code": "2026112700"}], "sortEnd": end}}})
+        res = FN.pull_flash(FN.SRC_EM, db, since="2026-11-27 00:00:00")   # 要往前翻, 而且一直接不上
+        assert (res["pages"], res["error"]) == (2, None), (end, res)
+        assert [p["sortEnd"] for _u, p in get.calls] == ["", "游标1"], (end, [p["sortEnd"] for _u, p in get.calls])
 
 
 def test_times_with_a_fractional_or_offset_suffix_are_still_accepted(db, monkeypatch):
@@ -854,6 +870,8 @@ def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app,
     never = f"{J._BOOT}-{int(seq2.partition('-')[2]) + 1000}"
     assert c.get(f"{stats}?seq={never}").get_json()["ticket"] is None      # 从没入过队的序号
     assert c.get(f"{stats}?seq=abc").get_json()["ticket"] is None         # 不像一个凭据的: 也是空
+    r = c.get(f"{stats}?seq={J._BOOT}-%C2%B2")                             # 上标数字「²」: isdigit() 为真, int() 会抛
+    assert r.status_code == 200 and r.get_json()["ticket"] is None, "不像凭据的凭据不能让接口 500"
 
 
 def test_a_credential_from_the_previous_process_is_not_mistaken_for_a_new_job(server_app, monkeypatch):
@@ -939,7 +957,7 @@ def test_ticket_of_a_job(server_app, monkeypatch):
     with server_app["app"].app_context():
         stuck = Job.query.order_by(Job.id.desc()).first()
     assert stuck.status == "running", f"前提: 任务表里的那一行停在了「运行中」(实际 {stuck.status})"
-    assert J.ticket(late[0]) is None, "任务收尾没落进库: 这个序号查出来也必须是空, 不能一直说它在跑"
+    assert J.ticket(late[0]) == "unrecorded", "任务跑完了、只是收尾没落进库: 要和「没有跑」分开说, 页面不能叫用户再点一次"
 
     # 请求线程查状态的两步之间, 工作线程恰好把这个任务从排队改成在跑(先登记「起跑了」, 再改登记簿): 不能回成「没跑」
     out4 = []
@@ -958,46 +976,91 @@ def test_ticket_of_a_job(server_app, monkeypatch):
         m.setattr(J, "_queue_log", FlipOnScan(J._queue_log))
         assert J.ticket(out4[0]) == "running", "任务已经起跑了, 不能说它「没跑」"
 
-    # 请求线程刚查完「在不在」, 工作线程恰好把这个序号从登记里挤掉了: 查状态这一下不能抛异常
+    # 请求线程刚要查登记, 工作线程恰好把这个序号挤出去了: 查状态这一下回空就行, 不能抛异常
     class EvictOnScan(dict):
+        """「查的这一刻被挤出去」: 先查在不在、再取值的写法走 __contains__(查的时候还在, 查完就被挤出去了 →
+        接着取值会 KeyError); 一步取值的写法走 get(取的时候已经没了 → 回默认值)"""
         def __contains__(self, key):
-            hit = dict.__contains__(self, key)
-            if hit:
-                dict.pop(self, key)
-            return hit
+            dict.pop(self, key, None)
+            return True
+        def get(self, key, default=None):
+            dict.pop(self, key, None)
+            return default
     with monkeypatch.context() as m:
         m.setattr(J, "_seq_jobs", EvictOnScan(J._seq_jobs))
-        assert J.ticket(out4[0]) == "running"
+        assert J.ticket(out4[0]) is None, "查的这一刻被挤出去: 回空, 不抛异常"
     J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
     J._seq_jobs.clear()
     assert J.ticket(seq_out[0]) is None and J.ticket(out2[0]) is None and J.ticket(late[0]) is None
+
+
+def _queue_log_violations(tree):
+    """一份语法树里「读了登记簿 _queue_log、却没走 _log_entries()」的行号。
+    算正当的只有三种: _log_entries() 自己的 list(_queue_log)、_queue_log.append(...)、_queue_log.clear()"""
+    import ast
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def enclosing(node):
+        while node in parent:
+            node = parent[node]
+            if isinstance(node, ast.FunctionDef):
+                return node.name
+        return None
+    bad = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Name) and node.id == "_queue_log" and isinstance(node.ctx, ast.Load)):
+            continue
+        p = parent[node]
+        copied = (isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "list"
+                  and p.args == [node] and enclosing(p) == "_log_entries")
+        written = (isinstance(p, ast.Attribute) and p.value is node and p.attr in ("append", "clear")
+                   and isinstance(parent.get(p), ast.Call))
+        if not (copied or written):
+            bad.append(node.lineno)
+    return bad
+
+
+def test_the_queue_log_is_only_read_through_a_copy():
+    """守门: server/jobs.py 里凡是「读」登记簿 _queue_log 的地方只能走 _log_entries()(它先一步拷完)。
+    直接 for / 推导式遍历它的写法, 在别的线程追加时会抛异常(见上一条用例; 在工作线程里抛的话任务会被丢掉)—
+    上一轮是顺着把五处各改了一遍, 没有拦着下一个人再写一处(第五轮评审意见)。按语法树查, 注释里的字不算"""
+    import ast
+    bad = _queue_log_violations(ast.parse((REPO / "server" / "jobs.py").read_text(encoding="utf-8")))
+    assert bad == [], f"读登记簿只能走 _log_entries(), 这几行没走: {bad}"
+    # 检查本身: 违规的写法要认得出, 正当的写法不能误报
+    for code in ("for e in _queue_log:\n    pass", "x = [e for e in _queue_log if e]", "any(e for e in _queue_log)",
+                 "x = list(_queue_log)", "def f():\n    return _queue_log", "x = _queue_log[0]", "x = len(_queue_log)"):
+        assert _queue_log_violations(ast.parse(code)) == [2 if code.startswith("def") else 1], code
+    for code in ("def _log_entries():\n    return list(_queue_log)", "_queue_log.append({})\n_queue_log.clear()",
+                 "_queue_log = collections.deque(maxlen=40)"):
+        assert _queue_log_violations(ast.parse(code)) == [], code
 
 
 def test_queue_log_is_read_from_a_copy_while_other_threads_append(server_app, monkeypatch):
     """请求线程和工作线程读登记簿(任务中心的轮询、页面查任务状态走 queue_snapshot; 入队去重、调度器的排队判断、
     工作线程起跑 / 收尾时改登记条目也都要扫一遍)时, 别的线程正在往里追加: 不能抛「deque mutated during iteration」—
     在工作线程里抛的话这个任务会被丢掉、它的登记条目永远停在「排队中」。逐个取的写法会抛(探针实测: 一个线程不停追加,
-    3 秒里抛 85 次); 先 list() 一步拷完再筛就不会"""
+    旧写法在第 1300 ~ 2600 轮之间抛, 110 次试验无一例外); 先 list() 一步拷完再筛就不会。
+    这里是行为上的佐证(等追加线程开始追加之后跑够 3000 轮, 每轮把几种读法各读一遍); 确定性的守门是下一条静态检查"""
     import collections
     import threading
-    import time
     from server import jobs as J
     log = collections.deque(maxlen=40)
     monkeypatch.setattr(J, "_queue_log", log)
-    stop = threading.Event()
+    stop, started = threading.Event(), threading.Event()
 
     def appender():
         i = 0
         while not stop.is_set():
             i += 1
             log.append({"seq": i, "kind": "noop", "target": "t", "state": "queued"})
+            if i == 1:
+                started.set()
     t = threading.Thread(target=appender, daemon=True)
     t.start()
-    calls = 0
+    assert started.wait(10), "追加线程没起来"
     try:
-        t0 = time.time()
-        while time.time() - t0 < 0.5:
-            calls += 1
+        for calls in range(1, 3001):                                # 按轮数跑够, 不卡时间: 机器再忙也只是慢, 不会误报
             assert len(J.queue_snapshot()) == 40, "登记簿一直是满的: 筛出来应当是 40 条"
             J.enqueue("noop", lambda append: 0, target=f"x{calls}")     # 队列满了之后它在去重那一步就返回, 照样要扫一遍登记簿
             J._set_log_state("none", "t", "queued", "running")          # 工作线程起跑 / 收尾时改登记簿里的那一条
@@ -1007,7 +1070,6 @@ def test_queue_log_is_read_from_a_copy_while_other_threads_append(server_app, mo
         t.join()
         while not J._q.empty():
             J._q.get_nowait()
-    assert calls > 1000, calls
 
 
 def test_stats_reads_the_job_state_before_the_numbers(server_app, db, monkeypatch):
@@ -1098,4 +1160,4 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
     # 条数写死(不是只卡下限): 删掉用例时这里先发现
-    assert n == 24 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    assert n == 25 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
