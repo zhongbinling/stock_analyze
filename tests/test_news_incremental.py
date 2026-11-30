@@ -415,17 +415,24 @@ def test_cli_paths_print_flash_failures(db, monkeypatch, chase, capsys):
 
 def test_summary_lines_when_a_feed_gives_nothing_usable(db, monkeypatch, chase):
     """接口回了一页但一条可用的都没有(空页 / 时间格式变了): 结果里不能写「只补到 None」(评审发现);
-    接口明明给了条目却一条都用不了, 是这一路取失败了 — 不能再记成功(独立评审: 新浪哪天把时间改成 ISO 格式,
-    每次都是「+0 行」而任务中心一直是 ✓)"""
+    这三路接口平时一直有新条目, 回空页、或者给了条目却一条都用不了, 都是这一路取失败了 — 不能再记成功
+    (独立评审: 新浪哪天把时间改成 ISO 格式, 每次都是「+0 行」而任务中心一直是 ✓; 复核: 空页只给提示的话,
+    东财返回的结构变了(被解析成空列表)照样报成功)"""
     _seed(db, FN.SRC_SINA, ["2026-11-29 22:00:00"])
     _fake_get(monkeypatch, _SINA_URL={1: _sina([]), 2: _sina([])})
     res = FN.pull_flash(FN.SRC_SINA, db, since="2026-11-29 21:00:00")
     assert (res["raw"], res["oldest"], res["joined"], res["error"], res["added"]) == (0, None, False, None, 0)
-    assert FN._flash_line(FN.SRC_SINA, res) == ("新浪快讯: +0 行 · ⚠ 接口回的是空页 · 至 2026-11-29 22:00:00", False)
+    assert FN._flash_line(FN.SRC_SINA, res) == ("✗ 新浪快讯: 接口回的是空页(这个接口平时一直有新条目, 多半是返回格式变了)", True)
     lines, failed = FN.summary_lines({"latest": {}, "major_news": {}, FN.SRC_SINA: res})
     assert lines == ["官方宏观: 近 3 日 +0 行 · 至 --", "东财快讯: +0 行 · 至 --",
-                     "新浪快讯: +0 行 · ⚠ 接口回的是空页 · 至 2026-11-29 22:00:00",
-                     "同花顺快讯: +0 行 · 至 --", "增量拉取完成: 共新增 0 行"] and failed == []
+                     "✗ 新浪快讯: 接口回的是空页(这个接口平时一直有新条目, 多半是返回格式变了)",
+                     "同花顺快讯: +0 行 · 至 --", "增量拉取完成, 但有来源没取到: 新浪快讯(见上)"], lines
+    assert failed == ["新浪快讯"]
+    # 翻页翻到后面才是空页: 说明接口没有更早的了(不是失败), 但要和「接上了」区分开
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026-11-30 09:00:00", "a")]), 2: _sina([])})
+    res = FN.pull_flash(FN.SRC_SINA, db, since="2026-11-29 21:00:00")
+    assert (res["pages"], res["joined"], res["error"]) == (2, False, None)
+    assert FN._flash_line(FN.SRC_SINA, res)[1] is False
     # 接口给了 2 条, 时间的格式都认不出(默认不往前翻时也一样)
     _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026/11/30 09:00", "时间格式变了"), ("", "没有时间")]), 2: _sina([])})
     for since in (None, "2026-11-29 21:00:00"):
@@ -441,6 +448,77 @@ def test_summary_lines_when_a_feed_gives_nothing_usable(db, monkeypatch, chase):
     assert (res["raw"], res["fetched"], res["added"], res["joined"]) == (4, 3, 3, True)
     assert FN._flash_line(FN.SRC_SINA, res) == (
         "新浪快讯: +3 行 · ⚠ 1 条没有标题或时间认不出, 没有入库 · 至 2026-11-30 09:00:00", False)
+
+
+def test_a_changed_response_shape_is_a_failure_for_every_feed(db, monkeypatch):
+    """接口是 200, 但返回的结构变了(字段改名 / 回了一个错误对象 / 条目变了): 三路都要当成这一路取失败。
+    (复核发现: 新浪 / 同花顺会 KeyError 被记成失败, 东财的解析却把认不出的结构悄悄变成了空列表 —
+    修「空页算失败」之前, 它是「+0 行、成功」。条目不是对象的也算结构变了: 三路一个规矩, 不悄悄丢掉那一条)"""
+    cases = ((FN.SRC_EM, "_EM_URL", {"data": {"other": []}}, "没有 data.fastNewsList"),      # 字段改名
+             (FN.SRC_EM, "_EM_URL", {"code": 500, "message": "系统异常"}, "没有 data"),       # 200 但回的是错误对象
+             (FN.SRC_EM, "_EM_URL", {"data": {"fastNewsList": [{"title": "条目还在", "showTime": "2026-11-30 09:00:00"}, "x"],
+                                                    "sortEnd": ""}}, "data.fastNewsList 里有不是对象的条目"),
+             (FN.SRC_EM, "_EM_URL", {"data": {"fastNewsList": [], "sortEnd": {"a": 1}}}, "没有 data.sortEnd"),   # 类型不对
+             (FN.SRC_SINA, "_SINA_URL", {"result": {"code": -1, "message": "拒绝"}}, "没有 result.data"),
+             (FN.SRC_SINA, "_SINA_URL", {"result": {"data": {"feed": {"list": ["x", {"rich_text": "条目还在"}]}}}},
+              "result.data.feed.list 里有不是对象的条目"),
+             (FN.SRC_THS, "_THS_URL", {"data": {"list": None}}, "没有 data.list"),            # 类型不对
+             (FN.SRC_THS, "_THS_URL", {"data": {"list": [None]}}, "data.list 里有不是对象的条目"),
+             (FN.SRC_THS, "_THS_URL", [], "没有 data"))                                     # 整个返回都不是对象
+    for src, attr, body, what in cases:
+        _fake_get(monkeypatch, **{attr: (lambda get, params, body=body: body)})
+        res = FN.pull_flash(src, db)
+        assert (res["pages"], res["raw"], res["error"]) == (0, 0, f"RuntimeError: 接口返回的结构变了({what})"), (src, res)
+        assert FN._flash_line(src, res) == (f"✗ {FN.NAME[src]}: 没取到 — RuntimeError: 接口返回的结构变了({what})", True), src
+        assert _rows(db, src) == [], f"{src}: 结构变了的时候一条都不入库"
+
+
+def test_times_with_a_fractional_or_offset_suffix_are_still_accepted(db, monkeypatch):
+    """带毫秒 / 时区后缀的时间照收(只要前 19 位是合法的): 改版前截到 19 位就是这样; 只认不出的(ISO 的 T 分隔)才算脏行
+    (复核发现: 补秒的那次修改把截断去掉了, 接口哪天带上毫秒就会整页判成认不出)"""
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([
+        ("2026-11-30 09:00:00.000", "毫秒"), ("2026-11-30 08:00:00+08:00", "时区"),
+        ("2026-11-30 07:00:00.123456+08:00", "都有"), ("2026-11-30 06:00:00Z", "UTC"),
+        ("2026-11-30T05:00:00", "T 分隔"), ("2026-11-30 04:00:00 明天", "不是后缀"),
+        ("2026/11/30 03:00:00.000", "后缀对但前 19 位就不对")])})
+    res = FN.pull_flash(FN.SRC_SINA, db)
+    assert (res["raw"], res["fetched"], res["added"]) == (7, 4, 4)
+    assert [x[0] for x in _rows(db, FN.SRC_SINA)] == ["2026-11-30 06:00:00", "2026-11-30 07:00:00",
+                                                     "2026-11-30 08:00:00", "2026-11-30 09:00:00"]
+
+
+def test_a_failed_stamp_does_not_fail_a_completed_pull(db, monkeypatch, capsys):
+    """「最近拉取」的时刻写不进库(库被锁 / 磁盘满): 只是卡片上少一项, 不能让一次已经完成的拉取变成失败,
+    更不能让它挡住更新链后面的 AI 分析(复核发现: 改之前这一步没有兜底)"""
+    _fake_refresh(monkeypatch, {s: _res(added=1, fetched=1, pages=1, latest="2026-12-01 04:00:00") for s in FN.FLASH},
+                  {0: 2, 1: 0, 2: 0})
+
+    def locked(con):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(FN, "_stamp_pull", locked)
+    res = FN.refresh(db, backfill=False)                 # 不抛: 拉取本身已经完成
+    assert res["major_news"]["added"] == 2 and res["latest"][FN.SRC_EM] == "2026-12-01 04:00:00"
+    assert "[news] 记「最近拉取」的时刻失败: database is locked" in capsys.readouterr().out
+    assert FN.last_pull(db) is None
+    monkeypatch.setattr(FN, "pull_flash", lambda src, path=None, since=None: dict(_res(added=1, fetched=1, pages=1)))
+    FN.catch_up("2026-11-27 12:00:00", db)                # 维护命令一样: 数据已经补进去了, 不为记时刻这一步报错
+    assert "记「最近拉取」的时刻失败" in capsys.readouterr().out and FN.last_pull(db) is None
+
+
+def test_every_timestamp_comes_from_one_clock(db, monkeypatch):
+    """入库时间(fetched_at)和「最近拉取」的时刻都从 _now() 取: 各写一份时间格式的话, 一改就对不上 —
+    卡片上「最近拉取 / 最近入库」正是拿这两个比较的(复核发现)"""
+    import pandas as pd
+    monkeypatch.setattr(FN, "_now", lambda: "2026-12-01 05:06:07")
+    monkeypatch.setattr(FN.T, "call", lambda api, fields="", **kw: pd.DataFrame(
+        [("标题", "2026-11-30 09:00:00", "新华网", None)], columns=["title", "pub_time", "src", "url"]))
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026-11-30 09:00:00", "新浪")])})
+    assert FN.fetch_day("20261130", db) == 1 and FN.pull_flash(FN.SRC_SINA, db)["added"] == 1
+    con = sqlite3.connect(str(db))
+    assert sorted({r[0] for r in con.execute("SELECT fetched_at FROM news_raw")}) == ["2026-12-01 05:06:07"]
+    con.close()
+    src = Path(FN.__file__).read_text(encoding="utf-8")
+    assert src.count('strftime("%Y-%m-%d %H:%M:%S")') == 1, "时间格式只写在 _now() 里"
 
 
 def test_times_given_to_the_minute_are_normalised(db, monkeypatch, chase):
@@ -644,6 +722,65 @@ def test_news_stats_include_the_last_pull(server_app, db):
     assert (r["last_run"]["at"], r["last_run"]["duration"]) == ("2026-11-30 02:26", 28.3)
     assert r["last_run"]["detail"] == ["官方宏观: 近 3 日 +4 行 · 至 2026-11-30", "东财快讯: +13 行 · 至 2026-11-30 01:52:21"]
     assert isinstance(r["last_run"]["id"], int)
+
+
+def test_news_stats_give_the_start_time_to_the_microsecond(server_app, db):
+    """last_run 再带一个带微秒的开始时间 started: 页面拿它和入队接口给的入队时刻比, 认「哪一个任务才是这次点击的」。
+    at 只到分钟(是给页面显示的): 同一分钟里点击之前跑的那个任务, 靠它分不开。带微秒是为了把认错的窗口压到一个时钟
+    刻度以内 — 精确到秒的话, 入队的同一秒里、之前点的那一次会被认成这次的结果。微秒要原样过一遍库(存进去再读出来)"""
+    from server import db as _db
+    from server.models import Job
+    c = server_app["client"]
+    with server_app["app"].app_context():
+        _db.session.add(Job(kind="news_inc", target="宏观新闻·增量", trigger="manual", status="fail", rc=1,
+                            started_at=dt.datetime(2026, 11, 30, 2, 26, 28, 123456)))
+        _db.session.commit()
+    r = c.get("/admin/api/macro/news/stats").get_json()
+    assert (r["last_run"]["at"], r["last_run"]["started"]) == ("2026-11-30 02:26", "2026-11-30 02:26:28.123456")
+
+
+def test_news_fetch_returns_the_enqueue_moment_taken_before_the_job_can_start(server_app, monkeypatch):
+    """点「增量拉取」的接口回一个入队时刻 at(服务器的钟, 带微秒): 页面认「开始时间不早于它的任务就是这次点击的」
+    (任务都是入队之后才开始的)。它必须在入队之前取 — 取在入队之后的话, 工作线程恰好在这一瞬起跑的任务开始时间
+    会比它早, 页面就认不出自己的任务, 白等 15 分钟"""
+    from server import jobs as J
+    monkeypatch.setattr(FN, "refresh", lambda path=None, backfill=True: {
+        "latest": {FN.SRC_MN: "2026-12-01 00:00:00"},
+        "major_news": {"added": 0, "recent": [], "backfill": False, "backfilled": 0, "backfill_added": 0, "limited": False},
+        **{s: _res(added=0, pages=1) for s in FN.FLASH}})
+    clock = [dt.datetime(2026, 12, 1, 10, 30, 5, 400000)]        # 工作线程给任务记开始时间用的就是这个钟
+    monkeypatch.setattr(J, "_now", lambda: clock[0])
+    real = J.enqueue
+
+    def enqueue_and_the_worker_starts_at_once(*a, **k):
+        ok = real(*a, **k)
+        with server_app["app"].app_context():                    # 工作线程立刻取走并起跑(还在入队这一刻)
+            J._execute(J._q.get_nowait())
+        clock[0] += dt.timedelta(seconds=2)                      # 入队这个调用又过了 2 秒才返回
+        return ok
+    monkeypatch.setattr(J, "enqueue", enqueue_and_the_worker_starts_at_once)
+    r = server_app["client"].post("/admin/api/macro/news/fetch", json={"mode": "incremental"})
+    at = r.get_json().get("at")
+    assert r.status_code == 200 and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}", at or ""), r.get_json()
+    last = server_app["client"].get("/admin/api/macro/news/stats").get_json()["last_run"]
+    assert (last["started"], last["status"]) == ("2026-12-01 10:30:05.400000", "done"), last
+    assert at <= last["started"], f"入队时刻({at})晚于这次任务的开始时间({last['started']}): 页面会认不出它"
+
+
+def test_news_stats_read_last_pull_even_when_the_row_counts_fail(server_app, db, monkeypatch):
+    """last_pull 读的是另一张表(news_meta): 行数那一组查询出错, 不能把它一起吞掉 — 各读各的, 读到多少给多少
+    (原来几条在同一个 try 里: 前面哪一条出错, 后面的就不执行了)"""
+    FN.ensure_db(db)
+    con = sqlite3.connect(str(db))
+    con.execute("INSERT INTO news_meta(key, value) VALUES('last_pull', '2026-12-01 10:30:00')")
+    con.commit()
+    con.close()
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("database disk image is malformed")
+    monkeypatch.setattr(FN, "sync_map", broken)
+    r = server_app["client"].get("/admin/api/macro/news/stats").get_json()
+    assert (r["last_pull"], r["sources"], r["total"]) == ("2026-12-01 10:30:00", [], 0), r
 
 
 def test_news_stats_show_last_fetch_time_and_names(server_app, db, monkeypatch):

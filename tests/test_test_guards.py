@@ -4,14 +4,19 @@
 护栏在 socket 建连接这一层拦: 连外部地址立刻报错; 本机回环放行; allow_network 夹具可以声明例外;
 被测代码把这个错误吞了的时候, 用例收尾时照样判失败。
 这里只用不可路由的文档保留地址(TEST-NET-3), 不做域名解析, 不真的往外连。
-不另起 pytest、不往 tests/ 里写临时文件: 收尾判定直接拿护栏的上下文管理器在进程内验(嵌套 pytest 会继承调用方的
-插件和参数, 固定文件名的探针在并行 / 同时跑两份时会互相踩 — 评审意见)。"""
+不另起 pytest、不往 tests/ 里写临时文件: 收尾判定直接在进程内验(嵌套 pytest 会继承调用方的插件和参数,
+固定文件名的探针在并行 / 同时跑两份时会互相踩 — 评审意见)。两层都验:
+  · 护栏的上下文管理器 _network_guard(装上 → 用例跑 → 收尾判定);
+  · 夹具函数 _no_network 本身 — 手动把它的生成器走一遍「开始 → 收尾」。别的用例走的都是上面那层,
+    夹具函数要是哪天没再包着它(写成了光 yield 不进 with), 那些用例照样通过, 被吞的联网就又不报了。"""
 import socket
 import sys
 import types
 import urllib.request
 
 import pytest
+
+RE = r"这个用例连了外部接口\(203\.0\.113\.1\)"
 
 
 def _conftest():
@@ -39,23 +44,69 @@ def test_a_swallowed_violation_fails_the_case_at_teardown(monkeypatch):
     """被测代码把错误吞了(取数函数常写成「失败只记一笔」): 用例自己不报错, 护栏在收尾时照样判失败。
     直接拿护栏的上下文管理器走一遍「装上 → 吞掉错误的连接 → 收尾」"""
     C = _conftest()
+    outer = socket.socket.connect                      # 这个用例自己的 autouse 护栏装上去的那一层
     violations = []
     guard = C._network_guard(types.SimpleNamespace(fixturenames=[]), monkeypatch, violations)
-    with pytest.raises(AssertionError, match=r"这个用例连了外部接口\(203\.0\.113\.1\)"):
+    inside = None
+    with pytest.raises(AssertionError, match=RE):
         with guard:
+            inside = socket.socket.connect             # 进到 with 里之后装着的那一层
             try:
                 socket.create_connection(("203.0.113.1", 80), timeout=5)
             except RuntimeError:
                 pass                                    # 吞掉: 用例自己不报错
             assert violations == ["203.0.113.1"]
-    assert socket.socket.connect.__name__ == "guard"     # 收尾之后护栏还在(到用例自己的 monkeypatch 收尾才卸)
+    # 按对象认, 不按名字认: 外面那一层也叫 guard, 只看名字的话这里没装上、或者收尾时被卸掉了, 都发现不了
+    assert inside is not None and inside is not outer, "进到 with 里时装上了自己的一层护栏"
+    assert_still_guarded(inside, outer)
+
+
+def assert_still_guarded(inside, outer):
+    """with 块退出之后这个用例仍然在护栏里: 里层留着(现在的写法), 或者退回到外面那一层(自己卸掉自己那一层也是正当写法) —
+    不能变成裸的 connect"""
+    assert socket.socket.connect is inside or socket.socket.connect is outer, "收尾之后护栏不见了: 外部连接又拦不住了"
+
+
+def test_the_real_fixture_fails_a_case_that_swallowed_a_violation(monkeypatch):
+    """夹具函数 _no_network 的收尾路径: 手动把它的生成器走一遍「用例开始 → 吞掉一次连接错误 → 用例结束」,
+    收尾必须判失败。pytest 跑用例时也是这样驱动夹具的(收尾 = 再 next 一次; 夹具里抛的错就是用例收尾报错)"""
+    C = _conftest()
+    fn = getattr(C._no_network, "__wrapped__", None)
+    assert fn is not None, "pytest 给夹具函数包了一层对象: 这里要拿到底层那个生成器函数"
+    outer = socket.socket.connect                      # 这个用例自己的 autouse 护栏装上去的那一层
+    fixture = fn(types.SimpleNamespace(fixturenames=[]), monkeypatch)
+    violations = next(fixture)                          # 用例开始
+    assert violations == [] and socket.socket.connect is not outer, "夹具开始时装上护栏、交出违规列表"
+    try:
+        socket.create_connection(("203.0.113.1", 80), timeout=5)
+    except RuntimeError:
+        pass                                            # 用例把错误吞了: 用例自己不报错
+    assert violations == ["203.0.113.1"]
+    with pytest.raises(AssertionError, match=RE):
+        next(fixture)                                   # 用例结束: 夹具收尾, 把被吞掉的这一笔判出来
+
+
+def test_the_real_fixture_closes_quietly_without_violations(monkeypatch):
+    """同一个夹具函数, 没有违规时收尾正常结束(不抛); 收尾之后这个用例仍在护栏里"""
+    C = _conftest()
+    outer = socket.socket.connect                      # 这个用例自己的 autouse 护栏装上去的那一层
+    fixture = C._no_network.__wrapped__(types.SimpleNamespace(fixturenames=[]), monkeypatch)
+    assert next(fixture) == []
+    inside = socket.socket.connect
+    assert inside is not outer, "夹具开始时装上了护栏"
+    with pytest.raises(StopIteration):
+        next(fixture)
+    assert_still_guarded(inside, outer)
 
 
 def test_guard_without_violations_closes_quietly(monkeypatch):
-    """没有违规: 收尾不报错; 回环连接不算违规"""
+    """没有违规: 收尾不报错; 回环连接不算违规; 正常退出之后这个用例仍在护栏里"""
     C = _conftest()
+    outer = socket.socket.connect                      # 这个用例自己的 autouse 护栏装上去的那一层
     violations = []
+    inside = None
     with C._network_guard(types.SimpleNamespace(fixturenames=[]), monkeypatch, violations):
+        inside = socket.socket.connect
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
@@ -64,6 +115,8 @@ def test_guard_without_violations_closes_quietly(monkeypatch):
         finally:
             srv.close()
     assert violations == []
+    assert inside is not None and inside is not outer, "进到 with 里时装上了自己的一层护栏"
+    assert_still_guarded(inside, outer)
 
 
 def test_declaring_allow_network_lifts_the_guard(allow_network):

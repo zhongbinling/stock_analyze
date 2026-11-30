@@ -791,11 +791,9 @@ loadSkPool();
 // D1-28 N1: 宏观新闻抓取卡
 // 卡片上的数字在「任务真的结束」之后才刷新。原先固定在点击后第 20 秒刷新一次: 任务要 20 ~ 30 秒(三路快讯是最后才写库的),
 // 刷新的时候数据还没进库, 看起来就像没拉到(2026-11-28 实测), 而且之后再也不刷新; 任务日志里也只有一句没有数字的「完成」。
-let newsSeenId = 0;                            // 页面见过的最大的增量任务编号(不论状态): 入队之后读不到状态时拿它当基线
 function newsRender(d) {
   const srcs = d.sources || [];                     // 列表: 顺序就是卡片上的顺序(官方宏观在前)
   const r = d.last_run;
-  if (r && r.id > newsSeenId) newsSeenId = r.id;
   $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
   $('newsDetail').innerHTML = srcs.length
     ? srcs.map(v => `${esc(v.name || v.code)}: <b>${v.rows}</b>条/${v.days}日(${v.first || '--'}~${v.last || '--'})`).join(' · ')
@@ -818,31 +816,34 @@ async function loadNewsStat() {
   catch (e) { $('newsStat').textContent = e.message; }
 }
 const newsSleep = ms => new Promise(r => setTimeout(r, ms));
-// 等这次点击对应的那一个任务结束。基线不能靠页面以前记的编号(页面在任务运行中打开、或者加载时接口出过错, 记下的就是 0,
-// 第一下查询会把以前的任务当成这次的结果): 入队之后向服务端读它此刻最新的一个增量任务, 以它为基线。
-async function newsWait(posted, err, since) {
+// 等这次点击对应的那一个任务结束。哪一个才是「这一次的」: 入队接口回一个入队时刻(服务器的钟, 带微秒), 任务都是入队
+// 之后才开始的, 它的开始时间(last_run.started)也是服务器的钟 — 所以「开始时间不早于入队时刻的最新的那一个已结束任务」
+// 就是它。
+//   · 不拿浏览器的钟去比: 和服务器的钟差几十秒、正好跨过整分钟就会漏认, 同一分钟里点击之前跑的那个任务反倒会认错;
+//   · 不靠页面自己记的任务编号: 页面在任务运行中打开、或者加载时接口出过错, 记下的就不可靠;
+//   · 这次的任务要是很快就结束了(断网时每一路都秒失败), 第一次查询时它已经结束 — 按时间照样认得出它。
+// posted = 入队成功。没入上队时原因已经显示在按钮旁(click 的 catch 里): 只有「同一个任务正在运行」才值得接着等 —
+// 接口给的本来就是编号最大的那一个任务, 正在跑的只能是它, 等它结束就行。
+async function newsWait(posted, since) {
   try {
-    // 入队失败的话原因已经显示在按钮旁了(click 的 catch 里写的), 这时不改它; 入队成功才说「已入队」
-    if (posted) $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
-    let cur = null;                                  // 服务端此刻最新的一个增量任务(新任务已经起跑的话就是它)
-    for (let i = 0; i < 3 && !cur; i++) {
-      if (i) await newsSleep(1000);
-      try { cur = (await api('/admin/api/macro/news/stats')).last_run || null; }
-      catch (e) { /* 这一轮没读到, 再读一次 */ }
+    if (posted) {
+      $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+    } else {
+      let d = null;
+      try { d = await api('/admin/api/macro/news/stats'); }
+      catch (e) { /* 没读到: 不等了, 原因留在按钮旁(那个任务结束时任务中心的轮询也会刷新这张卡) */ }
+      if (d) newsRender(d);                           // 顺手把卡片换成现在的样子(拒我的那个任务可能刚好已经跑完)
+      const r = d && d.last_run;
+      if (!r || r.status !== 'running') return;       // 没有正在跑的同类任务(队列满了, 或者它刚好已经跑完): 不等
+      $('newsMsg').textContent = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
     }
-    if (!posted && !(cur && cur.status === 'running')) return;  // 没入上队, 也没有正在跑的同类任务: 原因留在按钮旁
-    if (!posted) $('newsMsg').textContent = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
-    // 要等的是哪一个: 正在跑的这个(入队成功时它就是这次的任务; 被拒入队时是别人的那一次) / 比现有的都新的那一个
-    const base = Math.max(cur ? cur.id : 0, newsSeenId);
-    const target = cur && cur.status === 'running' ? cur.id : base + 1;
     for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
       await newsSleep(2000);
       let d;
       try { d = await api('/admin/api/macro/news/stats'); }
       catch (e) { continue; }                        // 这一轮没取到, 下一轮再看
       const r = d.last_run;
-      // 基线一个都没有(base = 0: 页面加载失败过, 入队之后状态也没读到)时, 只认点击之后才开始的任务
-      if (r && r.status !== 'running' && r.id >= target && (base > 0 || r.at >= since)) {
+      if (r && r.status !== 'running' && (!posted || r.started >= since)) {
         newsRender(d);
         $('newsMsg').textContent = r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
         return;
@@ -855,17 +856,18 @@ async function newsWait(posted, err, since) {
 }
 $('btnNewsInc').onclick = async () => {
   $('btnNewsInc').disabled = true;                  // 先禁用再入队: 连点两下也只入队一次、只有一轮等待
-  const t = new Date(), p2 = x => String(x).padStart(2, '0');
-  const since = `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`;   // 点击的时刻(与接口的 at 同一种写法)
-  let posted = false, err = '';
+  // since: 入队时刻(接口给的, 带微秒)。接口没给的话就什么都比不上 — 宁可等到超时, 也不能把以前的任务当成这次的结果
+  // (初值不能是空串: 任何时间都 >= '')
+  let posted = false, since;
   try {
     // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
-    await api('/admin/api/macro/news/fetch', {method: 'POST',
+    const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
       body: JSON.stringify({mode: 'incremental'})});
     posted = true;
+    since = r.at;
     poll(true);                          // 任务中心即时可见
-  } catch (e) { err = e.message; $('newsMsg').textContent = err; }   // 没入上队: 原因立刻显示, 不先说「已入队」
-  newsWait(posted, err, since);          // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
+  } catch (e) { $('newsMsg').textContent = e.message; }   // 没入上队: 原因立刻显示, 不先说「已入队」
+  newsWait(posted, since);                // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
 };
 $('btnNewsBackfill').onclick = async () => {
   if (!confirm('全史回补(2018起, 海量日较慢, 异步入队)?')) return;

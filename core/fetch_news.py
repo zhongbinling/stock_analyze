@@ -83,11 +83,21 @@ def _now() -> str:
 
 
 def _stamp_pull(con):
-    """记下「最近一次拉取」的时刻: refresh() / catch_up() 走完时在自己的连接上调一次。
+    """记下「最近一次拉取」的时刻: refresh() / catch_up() 走完时在自己的连接上调一次(经 _note_pull)。
     不能拿 MAX(news_raw.fetched_at) 当它 — 那是最近一次有新行入库的时刻, 一次全是 +0 行的成功拉取不会让它变"""
     con.execute("INSERT INTO news_meta(key, value) VALUES('last_pull', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_now(),))
     con.commit()
+
+
+def _note_pull(con):
+    """_stamp_pull 加上兜底: 写不进去(库被锁 / 磁盘满)只是卡片上少一项 — 不能让一次已经完成的拉取变成失败,
+    更不能让它挡住更新链后面的 AI 分析"""
+    try:
+        _stamp_pull(con)
+    except sqlite3.Error as e:
+        con.rollback()
+        print(f"[news] 记「最近拉取」的时刻失败: {e}")
 
 
 def last_pull(path=None, con=None):
@@ -134,7 +144,7 @@ def fetch_day(day_ymd: str, path=None, with_content: bool = False) -> int:
         return -1
     con = _conn(path)
     n = 0
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    now = _now()
     for df in frames:
         for _, r in df.iterrows():
             title = str(r.get("title") or "").strip()
@@ -234,12 +244,16 @@ FEEDS = {
 # AI 的处理量提上去之后改成 True; 或者用维护命令按需补一段: python fetch_news.py --catch-up "2026-11-27 08:00:00"
 CATCH_UP = False
 _PUB_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?")
+_TIME_SUFFIX = re.compile(r"(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?")     # 19 位之后允许的: 毫秒 / 时区一类的后缀
 
 
 def _norm_time(s) -> str | None:
     """时间串 → 'YYYY-MM-DD HH:MM:SS'; 认不出返回 None。只给到分钟的(接口或 --catch-up 的参数)补上秒:
-    库里的时间和比较都按 19 位算 — 按字符串比的话 '…08:00:00' <= '…08:00' 为假"""
+    库里的时间和比较都按 19 位算 — 按字符串比的话 '…08:00:00' <= '…08:00' 为假。
+    19 位之后带毫秒 / 时区后缀的截掉(按接口给的那个时刻算, 不换算时区); 别的形式(ISO 的 T 分隔)算认不出"""
     s = str(s or "").strip()
+    if len(s) > 19:
+        return s[:19] if _PUB_RE.fullmatch(s[:19]) and _TIME_SUFFIX.fullmatch(s[19:]) else None
     if not _PUB_RE.fullmatch(s):
         return None
     return s if len(s) == 19 else s + ":00"
@@ -262,37 +276,59 @@ def _row(pub, title, url=None, content=None) -> dict:
             "content": str(content or "").strip()[:2000]}
 
 
+def _field(obj, path: str, kind):
+    """按路径取接口返回里的那一块('data.fastNewsList' 这样的); 结构变了(字段不在、类型不对)就报错, 并指到
+    第一处不对的地方。不能悄悄当成空列表: 那样接口一改格式, 这一路就永远是「+0 行」还报成功。
+    要的是列表时, 里面每一条都得是对象(条目变了也算结构变了 — 不能悄悄丢掉这一条)"""
+    cur = obj
+    seen = []
+    for name in path.split("."):
+        seen.append(name)
+        if not isinstance(cur, dict) or name not in cur:
+            raise RuntimeError(f"接口返回的结构变了(没有 {'.'.join(seen)})")
+        cur = cur[name]
+    if not isinstance(cur, kind):
+        raise RuntimeError(f"接口返回的结构变了(没有 {path})")
+    if kind is list and not all(isinstance(x, dict) for x in cur):
+        raise RuntimeError(f"接口返回的结构变了({path} 里有不是对象的条目)")
+    return cur
+
+
 def _em_page(cursor):
     """东财快讯的一页(固定 200 条)。cursor: 上一页响应里回的游标(第一页传空)→ (这一页的行, 下一页的游标)"""
-    data = _get_json(_EM_URL, {"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": cursor,
-                               "pageSize": "200", "req_trace": str(int(time.time() * 1000))}).get("data") or {}
+    js = _get_json(_EM_URL, {"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": cursor,
+                             "pageSize": "200", "req_trace": str(int(time.time() * 1000))})
+    items = _field(js, "data.fastNewsList", list)
     rows = [_row(x.get("showTime"), x.get("title"),
                  f"https://finance.eastmoney.com/a/{x['code']}.html" if x.get("code") else None, x.get("summary"))
-            for x in (data.get("fastNewsList") or []) if isinstance(x, dict)]
-    return rows, str(data.get("sortEnd") or "")
+            for x in items]
+    end = _field(js, "data.sortEnd", (str, int, type(None)))
+    return rows, str(end or "")
 
 
 def _sina_page(page, size=20):
     """新浪全球快讯的一页(size 条, 默认 20 = akshare 的页长; 要往前翻时用 100): 拿内容当标题, 全文留在 content。
     按页号往前翻的期间最前面还在来新条目: 新条目把旧条目往后挤, 后一页和前一页重叠几条(入库时去重), 不会漏条
     (out/_probe/news_inc/review/probe_drift.py 对照过; 会漏的只有「最前面的条目被撤掉」这种接口行为, 没见过)"""
-    data = _get_json(_SINA_URL, {"page": str(page), "page_size": str(size), "zhibo_id": "152", "tag_id": "0",
-                                 "dire": "f", "dpc": "1", "pagesize": str(size), "type": "1"})
-    rows = [_row(x.get("create_time"), x.get("rich_text"), None, x.get("rich_text"))
-            for x in data["result"]["data"]["feed"]["list"]]
+    js = _get_json(_SINA_URL, {"page": str(page), "page_size": str(size), "zhibo_id": "152", "tag_id": "0",
+                               "dire": "f", "dpc": "1", "pagesize": str(size), "type": "1"})
+    items = _field(js, "result.data.feed.list", list)
+    rows = [_row(x.get("create_time"), x.get("rich_text"), None, x.get("rich_text")) for x in items]
     return rows, page + 1
 
 
 def _ths_page(page, size=20):
     """同花顺快讯的一页(size 条, 默认 20; 要往前翻时用 100): 接口给的时间是 unix 秒"""
     from datetime import datetime
+    js = _get_json(_THS_URL, {"page": str(page), "tag": "", "track": "website", "pagesize": str(size)})
+    items = _field(js, "data.list", list)
     rows = []
-    for x in _get_json(_THS_URL, {"page": str(page), "tag": "", "track": "website",
-                                  "pagesize": str(size)})["data"]["list"]:
+    for x in items:
+        pub = None
         try:
-            pub = datetime.fromtimestamp(int(x["rtime"])).strftime("%Y-%m-%d %H:%M:%S")
+            pub = datetime.fromtimestamp(int(x["rtime"])).isoformat(sep=" ", timespec="seconds")
         except (KeyError, TypeError, ValueError, OSError, OverflowError):
-            pub = None
+            pass
         rows.append(_row(pub, x.get("title"), x.get("url"), x.get("digest")))
     return rows, page + 1
 
@@ -356,7 +392,7 @@ def pull_flash(src: str, path=None, since=None) -> dict:
     out["joined"] = out["error"] is None and (reached or not chase)
     con = _conn(path)
     try:
-        out.update(_store_rows(con, src, rows, time.strftime("%Y-%m-%d %H:%M:%S")))
+        out.update(_store_rows(con, src, rows, _now()))
         con.commit()
         out["latest"] = con.execute("SELECT MAX(pub_time) FROM news_raw WHERE src=?", (src,)).fetchone()[0]
     finally:
@@ -534,8 +570,8 @@ def refresh(path=None, backfill: bool = True) -> dict:
     # 任务日志里的「至 …」只用 res["latest"] 这一份)
     con = _conn(path)
     try:
-        _stamp_pull(con)
         res["latest"] = {SRC_MN: con.execute("SELECT MAX(pub_time) FROM news_raw WHERE src=?", (SRC_MN,)).fetchone()[0]}
+        _note_pull(con)
     finally:
         con.close()
     res["latest"].update({src: res[src]["latest"] for src in FLASH})
@@ -598,11 +634,12 @@ def _flash_line(src, r: dict) -> tuple:
     raw = r.get("raw")
     if raw and not r.get("fetched"):                     # 接口给了条目, 一条都用不了: 时间格式变了之类, 算这一路失败
         return f"✗ {NAME[src]}: 接口返回的 {raw} 条一条都用不了(没有标题, 或时间的格式认不出)", True
-    if "raw" in r:
-        if raw > r.get("fetched", 0):
-            line += f" · ⚠ {raw - r.get('fetched', 0)} 条没有标题或时间认不出, 没有入库"
-        elif not raw and not r.get("added"):
-            line += " · ⚠ 接口回的是空页"
+    if "raw" in r and not raw and not r.get("added"):
+        # 接口回的是空页。这三路平时一直有新条目, 空页多半是返回格式变了(解析不出的结构也走这里): 算失败。
+        # 往前翻到后面才是空页是另一回事(接口没有更早的了), 那时 raw 不为 0
+        return f"✗ {NAME[src]}: 接口回的是空页(这个接口平时一直有新条目, 多半是返回格式变了)", True
+    if "raw" in r and raw > r.get("fetched", 0):
+        line += f" · ⚠ {raw - r.get('fetched', 0)} 条没有标题或时间认不出, 没有入库"
     more = (r.get("pages") or 0) - 1                     # 最新一页之外又翻了几页
     if not r.get("joined", True) and r.get("oldest"):    # 没接上(一条可用的都没有时上面已经说过原因)
         gap = f", 与库里原有的 {r.get('before')} 之间可能还有缺口"
@@ -628,7 +665,7 @@ def catch_up(since: str, path=None) -> dict:
     res = {src: pull_flash(src, path, since=since) for src in FLASH}
     con = _conn(path)
     try:
-        _stamp_pull(con)
+        _note_pull(con)
     finally:
         con.close()
     for src in FLASH:

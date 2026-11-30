@@ -1017,15 +1017,21 @@ def api_macro_news_stats():
             out["last_fetch"] = con.execute("SELECT MAX(fetched_at) FROM news_raw").fetchone()[0]
             # 列表(不是对象): 顺序就是卡片上的顺序。jsonify 会给对象的键排序, 官方宏观就排不到最前面了
             out["sources"] = [dict(v, code=k) for k, v in FN.sync_map(con=con).items()]
-            out["last_pull"] = FN.last_pull(con=con)      # 最近一次拉取走完的时刻(news_meta; 老库还没有这张表时为空)
         except sq.Error:
             pass                                   # 库在、表还没建: 同「暂无数据」
+        try:
+            out["last_pull"] = FN.last_pull(con=con)      # 最近一次拉取走完的时刻(news_meta; 老库还没有这张表时为空)
+        except sq.Error:
+            pass                                   # 单独兜: 它读的是另一张表, 不能跟着上面那一组一起丢
         finally:
             con.close()
     last = Job.query.filter_by(kind="news_inc").order_by(Job.id.desc()).first()
     if last is not None:
         out["last_run"] = {"id": last.id, "status": last.status, "rc": last.rc,
                            "at": last.started_at.strftime("%Y-%m-%d %H:%M") if last.started_at else "",
+                           # 开始时间, 服务器的钟, 带微秒: 页面拿它和入队接口给的入队时刻比, 认「这一个任务是不是这次点击的」
+                           # (at 只到分钟, 是给页面显示的)
+                           "started": last.started_at.strftime("%Y-%m-%d %H:%M:%S.%f") if last.started_at else "",
                            "duration": last.duration_s,
                            # 任务日志里属于这次拉取的那几行(去掉「开始 / 结束」两行)
                            "detail": [ln for ln in (last.log or "").splitlines()
@@ -1038,7 +1044,8 @@ def api_macro_news_stats():
 def api_macro_news_fetch():
     """D1-28 N1: 抓取控制 — mode=backfill(全史回补)/incremental(近3日+em)。
     D1-31: incremental亦入队 — 曾同步'秒级', 实际含tushare限频重试+三路
-    快讯+渐进回补10日, 阻塞请求分钟级且与更新链并发写macro.db"""
+    快讯+渐进回补10日, 阻塞请求分钟级且与更新链并发写macro.db
+    入队成功时回 at(入队时刻, 带微秒): 数据管理页靠它认「哪一个任务才是这次点击的」(见下)"""
     from server import jobs
     d = request.get_json(force=True, silent=True) or {}
     mode = d.get("mode", "incremental")
@@ -1057,8 +1064,13 @@ def api_macro_news_fetch():
         for ln in lines:              # 每个来源一行: 新增多少、到哪天、哪里失败。原先这里只有一句没有数字的「完成」—
             append(ln)                # 抓取过程的打印进的是服务日志, 任务日志里什么也看不出来
         return 1 if failed else 0     # 有来源没取到: 任务记为失败(原先照样报成功)
+    # 入队时刻(服务器的钟, 带微秒): 页面等的是「开始时间(last_run.started)不早于它的任务」— 任务都是入队之后才开始的,
+    # 开始时间也是这个钟给的。必须在入队之前取: 取在入队之后的话, 工作线程恰好在这一瞬起跑的任务开始时间会比它早,
+    # 页面就认不出它了
+    at = jobs._now().strftime("%Y-%m-%d %H:%M:%S.%f")
     ok, msg = jobs.enqueue("news_inc", fn, target="宏观新闻·增量", trigger="manual")
-    return jsonify({"ok": bool(ok), "msg": msg + (" — 进度与结果见任务中心" if ok else "")}), \
+    return jsonify({"ok": bool(ok), "msg": msg + (" — 进度与结果见任务中心" if ok else ""),
+                    **({"at": at} if ok else {})}), \
         (200 if ok else 409)
 
 
