@@ -98,9 +98,8 @@ def test_refresh_backfill_false_skips_progressive(env, monkeypatch):
     monkeypatch.setattr(FN, "fetch_day",
                         lambda d, path=None, with_content=False, lookback=None:
                         calls.append(d) or 0)
-    monkeypatch.setattr(FN, "refresh_em", lambda path=None: 0)
-    monkeypatch.setattr(FN, "refresh_sina", lambda path=None: 0)
-    monkeypatch.setattr(FN, "refresh_ths", lambda path=None: 0)
+    monkeypatch.setattr(FN, "pull_flash", lambda src, path=None: {"added": 0, "fetched": 0, "pages": 1, "oldest": None,
+                                                                  "before": None, "latest": None, "error": None, "joined": True})
     monkeypatch.setattr(FN, "_summary", lambda path=None: None)
     import datetime as dt2
     monkeypatch.setattr("time.sleep", lambda s: None)

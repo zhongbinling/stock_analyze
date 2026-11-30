@@ -20,6 +20,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "RT_DB", tmp_path / "realtime.db")
     monkeypatch.setattr(rt, "_state", {"date": None, "samples": [], "updated_at": None})
     monkeypatch.setattr(rt, "_day_cache", {})
+    # latest() 会顺带取「昨日累计额曲线 / 昨日 ETF 曲线」(联网: curl 子进程 + tushare)。这里的用例不断言它们 —
+    # 原先没替身, 两条用例每跑一次全套就真的连一次外部接口(失败被吞, 看不出来; 2026-12-01 被禁止联网的护栏抓到)
+    monkeypatch.setattr(rt, "_yday_curve", lambda display_date: None)
+    monkeypatch.setattr(rt, "_yday_etf_curve", lambda display_date: None)
     return {"rt": rt, "mp": monkeypatch, "db": tmp_path / "realtime.db"}
 
 

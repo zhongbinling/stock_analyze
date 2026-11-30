@@ -196,10 +196,10 @@ def test_refresh_logs_increment_vs_inventory(tmp_path, monkeypatch, capsys):
         return 2 if d == dt.date.today().strftime("%Y%m%d") else 3
     monkeypatch.setattr(FN, "fetch_day", fake_day)
     monkeypatch.setattr(FN, "days_done", lambda src, path=None: set())
-    monkeypatch.setattr(FN, "refresh_em", lambda p=None: 1)
-    monkeypatch.setattr(FN, "refresh_sina", lambda p=None: 1)
-    monkeypatch.setattr(FN, "refresh_ths", lambda p=None: 1)
-    assert FN.refresh(db, backfill=False) is True
+    monkeypatch.setattr(FN, "pull_flash", lambda src, path=None: {
+        "added": 1, "fetched": 1, "pages": 1, "oldest": None, "before": None, "latest": None, "error": None, "joined": True})
+    res = FN.refresh(db, backfill=False)
+    assert res["major_news"]["added"] == 8 and [res[s]["added"] for s in FN.FLASH] == [1, 1, 1]
     out = capsys.readouterr().out
     assert "库存 major_news: 2行 / 覆盖2日" in out          # 库存口径(非本次)
-    assert "本次增量: major_news +8行" in out               # 近3日 2+3+3
+    assert "本次增量: major_news +8行 · em +1 · sina +1 · ths +1" in out   # 近3日 2+3+3

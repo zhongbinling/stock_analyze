@@ -54,16 +54,12 @@ def test_fetch_day_paginates_and_upserts(env, monkeypatch):
 
 
 def test_refresh_em_stores_digest(env, monkeypatch):
-    class FakeAK:
-        @staticmethod
-        def stock_info_global_em():
-            return pd.DataFrame([
-                {"标题": "央行降准", "发布时间": "2026-11-01 10:00:00",
-                 "链接": "http://e/1", "摘要": "降准0.5个百分点"},
-                {"标题": "", "发布时间": "x", "链接": "", "摘要": ""},   # 脏行跳过
-            ])
-    import types
-    monkeypatch.setitem(sys.modules, "akshare", FakeAK)
+    """东财快讯的最新一页: 摘要入库; 没标题的脏行跳过。接口是替身(测试不许联网; 翻页补缺口的用例见
+    tests/test_news_incremental.py)"""
+    monkeypatch.setattr(FN, "_get_json", lambda url, params: {"data": {"fastNewsList": [
+        {"title": "央行降准", "showTime": "2026-11-01 10:00:00", "code": "1", "summary": "降准0.5个百分点"},
+        {"title": "", "showTime": "x", "code": "2", "summary": ""},   # 脏行跳过
+    ], "sortEnd": ""}})
     n = FN.refresh_em()
     assert n == 1
     con = sqlite3.connect(str(env["db"]))
@@ -85,6 +81,7 @@ def test_run_skips_done_days(env, monkeypatch):
     monkeypatch.setattr(FN, "fetch_day",
                         lambda d, path=None: calls.append(d) or 0)
     monkeypatch.setattr(FN, "refresh_em", lambda path=None: 0)
+    monkeypatch.setattr("time.sleep", lambda s: None)     # 逐日限速的等待旁路: 不旁路的话这条用例要跑 113 秒
     import datetime as dt
     today = dt.date.today()
     FN.run("20261028", today.strftime("%Y%m%d"), env["db"])

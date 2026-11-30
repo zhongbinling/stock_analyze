@@ -1001,21 +1001,33 @@ def api_macro_float():
 @bp_admin.get("/api/macro/news/stats")
 @require_level(7)
 def api_macro_news_stats():
-    """D1-28 N1: 新闻抓取同步区间图(每源覆盖/起止/行数)"""
+    """D1-28 N1: 新闻抓取同步区间图(每源 行数 / 覆盖日数 / 起止 / 中文名) + 最近一次抓取的时间 + 最近一次增量任务的结果。
+    后两项是给数据管理页的新闻卡分辨「页面没刷新」和「数据没更新」用的(2026-11-30: 拉取其实成功了,
+    页面却在任务结束前刷新了一次就不再刷新, 看起来像没拉到)。只读库。"""
     import fetch_news as FN
     import sqlite3 as sq
-    from server import macro
-    p = macro.CORE / "data" / "macro.db"
-    if not p.exists():
-        return jsonify({"sources": {}, "total": 0})
-    con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
-    try:
-        total = con.execute("SELECT COUNT(*) FROM news_raw").fetchone()[0]
-    except sq.Error:
-        return jsonify({"sources": {}, "total": 0})
-    finally:
-        con.close()
-    return jsonify({"sources": FN.sync_map(), "total": total})
+    out = {"sources": [], "total": 0, "last_fetch": None, "last_run": None}
+    p = FN.MACRO_DB
+    if p.exists():
+        con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
+        try:
+            out["total"] = con.execute("SELECT COUNT(*) FROM news_raw").fetchone()[0]
+            out["last_fetch"] = con.execute("SELECT MAX(fetched_at) FROM news_raw").fetchone()[0]
+            # 列表(不是对象): 顺序就是卡片上的顺序。jsonify 会给对象的键排序, 官方宏观就排不到最前面了
+            out["sources"] = [dict(v, code=k) for k, v in FN.sync_map(con=con).items()]
+        except sq.Error:
+            pass                                   # 库在、表还没建: 同「暂无数据」
+        finally:
+            con.close()
+    last = Job.query.filter_by(kind="news_inc").order_by(Job.id.desc()).first()
+    if last is not None:
+        out["last_run"] = {"id": last.id, "status": last.status, "rc": last.rc,
+                           "at": last.started_at.strftime("%Y-%m-%d %H:%M") if last.started_at else "",
+                           "duration": last.duration_s,
+                           # 任务日志里属于这次拉取的那几行(去掉「开始 / 结束」两行)
+                           "detail": [ln for ln in (last.log or "").splitlines()
+                                      if ln.strip() and not ln.startswith("[")]}
+    return jsonify(out)
 
 
 @bp_admin.post("/api/macro/news/fetch")
@@ -1034,11 +1046,14 @@ def api_macro_news_fetch():
         ok, msg = jobs.enqueue("backfill", jobs.task_backfill("news_fetch", start),
                                target=f"宏观新闻回补(自{start})", trigger="manual")
         return jsonify({"ok": ok, "msg": msg + " — 全史回补已入队(2018海量日较慢), 进度见任务中心"})
+
     def fn(append):
         import fetch_news as FN
-        FN.refresh()            # 近3日major_news(含content) + em/新浪/同花顺快讯 + 渐进回补10日
-        append("增量拉取完成: 近3日major_news + 三路快讯 + 渐进回补10日")
-        return 0
+        res = FN.refresh()            # 近 3 日 major_news(含正文) + 三路快讯(接不上库里原有的就往前翻页补齐) + 渐进回补 10 日
+        lines, failed = FN.summary_lines(res)
+        for ln in lines:              # 每个来源一行: 新增多少、到哪天、哪里失败。原先这里只有一句没有数字的「完成」—
+            append(ln)                # 抓取过程的打印进的是服务日志, 任务日志里什么也看不出来
+        return 1 if failed else 0     # 有来源没取到: 任务记为失败(原先照样报成功)
     ok, msg = jobs.enqueue("news_inc", fn, target="宏观新闻·增量", trigger="manual")
     return jsonify({"ok": bool(ok), "msg": msg + (" — 进度与结果见任务中心" if ok else "")}), \
         (200 if ok else 409)

@@ -272,6 +272,50 @@ def _isolate_views_store(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "VIEWS_STORE", tmp_path / "views_store")
 
 
+@pytest.fixture(autouse=True)
+def _no_network(request, monkeypatch):
+    """每个测试默认不许联网 — 在 socket 建连接这一层拦住: 外部连接立刻报错, 不是慢慢等超时, 更不是悄悄打进真实接口。
+    2026-12-01 实测: 抓取模块里接口替身的位置换了一下, 三个旧用例没人拦, 真的连到了东财快讯的接口(结果写进了临时库,
+    8 个文件跑了 196 秒)。本机回环(127.0.0.1 / ::1)放行: 起本地服务当替身的用例要用。
+    确实需要联网的用例声明 allow_network 夹具。
+    被测代码要是把这个错误吞了(取数函数常常「失败只记一笔」), 用例自己不一定报错 — 所以这里记下每一次违规,
+    用例收尾时再判一次。拦不到的: curl 子进程、curl_cffi 这类不走 Python socket 的请求(要靠替身)。
+    → (夹具的返回值)这次用例里的违规地址列表"""
+    violations = []
+    if "allow_network" in request.fixturenames:
+        yield violations
+        return
+    import socket
+    connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
+    local = ("127.0.0.1", "localhost", "::1")
+
+    def host_of(address):
+        return address[0] if isinstance(address, tuple) else getattr(address, "ip", None)
+
+    def guard(self, address, *a, **k):
+        host = host_of(address)
+        if host not in local:
+            violations.append(host)
+            raise RuntimeError(f"测试里不许联网({host}): 外部接口一律用替身; "
+                               "确实要联网的用例声明 allow_network 夹具")
+        return connect(self, address, *a, **k)
+
+    def guard_ex(self, address, *a, **k):
+        guard(self, address, *a, **k)
+        return connect_ex(self, address, *a, **k)
+
+    monkeypatch.setattr(socket.socket, "connect", guard)
+    monkeypatch.setattr(socket.socket, "connect_ex", guard_ex)
+    yield violations
+    assert not violations, (f"这个用例连了外部接口({violations[0]}): 外部接口一律用替身 — "
+                            "被测代码多半把这个错误吞了, 所以用例自己没报错")
+
+
+@pytest.fixture()
+def allow_network():
+    """声明这个用例确实要联网(慎用: 结果随网络和外部接口变, 本机还会间歇性连不上 tushare.pro / github.com)"""
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _real_stock_pool_canary():
     """守卫: 测试期间生产自选池成员不得变化 — 没有测试应该增删改池成员(页面上

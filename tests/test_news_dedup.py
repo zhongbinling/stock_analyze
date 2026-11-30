@@ -52,15 +52,11 @@ def test_refresh_em_dedup(env, monkeypatch):
     con.execute("INSERT INTO news_raw(src,pub_time,title) VALUES('ths_flash','2026-11-05 09:00','已有新闻')")
     con.commit(); con.close()
 
-    class FakeAK:
-        @staticmethod
-        def stock_info_global_em():
-            return pd.DataFrame([
-                {"标题": "已有新闻", "发布时间": "2026-11-05 10:00", "链接": "", "摘要": "t"},  # 重复
-                {"标题": "新新闻", "发布时间": "2026-11-05 10:01", "链接": "", "摘要": "n"},  # 新
-            ])
-    import types
-    monkeypatch.setitem(sys.modules, "akshare", FakeAK)
+    # 东财快讯的最新一页(接口替身): 一条与 ths 同日同标题(重复), 一条新的
+    monkeypatch.setattr(FN, "_get_json", lambda url, params: {"data": {"fastNewsList": [
+        {"title": "已有新闻", "showTime": "2026-11-05 10:00:00", "code": "1", "summary": "t"},
+        {"title": "新新闻", "showTime": "2026-11-05 10:01:00", "code": "2", "summary": "n"},
+    ], "sortEnd": ""}})
     n = FN.refresh_em(env["db"])
     con = sqlite3.connect(str(env["db"]))
     total = con.execute("SELECT COUNT(*) FROM news_raw").fetchone()[0]

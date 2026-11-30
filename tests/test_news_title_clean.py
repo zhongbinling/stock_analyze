@@ -81,12 +81,8 @@ def test_refresh_em_cleans(env, monkeypatch):
     import pandas as pd
     full = ("【某部委发布重要政策文件支持行业发展】今日某部委正式印发文件，"
             "提出多项措施，全文如下……" * 3)
-    class FakeAK:
-        @staticmethod
-        def stock_info_global_em():
-            return pd.DataFrame([
-                {"标题": full, "发布时间": "2026-11-06 10:00", "链接": "", "摘要": full}])
-    monkeypatch.setitem(sys.modules, "akshare", FakeAK)
+    monkeypatch.setattr(FN, "_get_json", lambda url, params: {"data": {"fastNewsList": [
+        {"title": full, "showTime": "2026-11-06 10:00:00", "code": "1", "summary": full}], "sortEnd": ""}})
     FN.refresh_em(env)
     con = sqlite3.connect(str(env))
     t, c = con.execute("SELECT title, content FROM news_raw").fetchone()

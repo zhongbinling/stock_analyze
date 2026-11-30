@@ -76,14 +76,17 @@
 
 <section class="card">
   <h2>宏观新闻抓取 <span class="hint" id="newsStat">加载中…</span></h2>
-  <p class="hint">macro.db·news_raw 轻量标题层 — tushare major_news(官方宏观, 2018起深史) + 东财快讯增量(含摘要);
-    正文由AI分析阶段按需重查; 抓取与分析解耦(D1-28 N1)</p>
+  <p class="hint">macro.db·news_raw 轻量标题层 — tushare major_news(官方宏观, 2018起深史) + 三路快讯(东财 / 新浪 / 同花顺);
+    正文由AI分析阶段按需重查; 抓取与分析解耦(D1-28 N1)。<br>
+    「增量拉取」取近 3 日的官方宏观和三路快讯的最新一页(东财 200 条, 新浪 / 同花顺各 20 条), 一般 20 ~ 30 秒:
+    任务结束后这里的数字才刷新, 每个来源新增了多少、到哪一天写在下面。</p>
   <div class="row-flex" style="gap:10px;flex-wrap:wrap">
     <span class="hint" id="newsDetail">--</span>
     <button class="btn primary" id="btnNewsInc">增量拉取</button>
     <button class="btn" id="btnNewsBackfill">全史回补</button>
     <span class="hint" id="newsMsg"></span>
   </div>
+  <div class="hint" id="newsLast" style="margin-top:6px;white-space:pre-line"></div>
 </section>
 
 <section class="card">
@@ -380,6 +383,7 @@ async function poll(quick) {
     } else {
       if (tcWasRunning) {
         loadDatasets();    // D1-11 E2: 任务结束(修复/补全完成)自动刷新资产表
+        loadNewsStat();    // 新闻抓取 / 回补结束: 新闻卡跟着刷新(原先只在页面加载时读一次)
         if (pendingRecheck) {          // D1-13①: 修复全部缺口后自动复检(体检→修复→复检闭环)
           pendingRecheck = false;
           setTimeout(() => $('btnCheck').click(), 800);
@@ -785,25 +789,67 @@ $('btnSkNightly').onclick = async () => {
 };
 loadSkPool();
 // D1-28 N1: 宏观新闻抓取卡
+// 卡片上的数字在「任务真的结束」之后才刷新。原先固定在点击后第 20 秒刷新一次: 任务要 20 ~ 30 秒(三路快讯是最后才写库的),
+// 刷新的时候数据还没进库, 看起来就像没拉到(2026-11-28 实测), 而且之后再也不刷新; 任务日志里也只有一句没有数字的「完成」。
+let newsDoneId = 0;                            // 最近一个已结束的增量任务: 点了之后等的就是比它更新的那一个
+function newsRender(d) {
+  const srcs = d.sources || [];                     // 列表: 顺序就是卡片上的顺序(官方宏观在前)
+  const r = d.last_run;
+  if (r && r.status !== 'running' && r.id > newsDoneId) newsDoneId = r.id;
+  $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
+  $('newsDetail').innerHTML = srcs.length
+    ? srcs.map(v => `${esc(v.name || v.code)}: <b>${v.rows}</b>条/${v.days}日(${v.first || '--'}~${v.last || '--'})`).join(' · ')
+    : '--';
+  let last = d.last_fetch ? `最近抓取: ${d.last_fetch.slice(5, 16)}` : '还没抓取过';
+  if (r) {
+    const st = r.status === 'running' ? '运行中' : r.status === 'done' ? '成功' : '失败';
+    last += `\n上次增量 ${r.at.slice(5)} · ${st}${r.duration != null ? `(${Math.round(r.duration)} 秒)` : ''}`;
+    if ((r.detail || []).length) last += '\n' + r.detail.join('\n');
+  }
+  $('newsLast').textContent = last;         // 任务日志里的文字原样显示(textContent), 不当成 HTML
+}
 async function loadNewsStat() {
+  try { newsRender(await api('/admin/api/macro/news/stats')); }
+  catch (e) { $('newsStat').textContent = e.message; }
+}
+const newsSleep = ms => new Promise(r => setTimeout(r, ms));
+async function newsWait(before, posted, err) {
+  $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+  $('btnNewsInc').disabled = true;                  // 等的时候按钮按不了: 同一时刻只会有一轮等待
   try {
-    const d = await api('/admin/api/macro/news/stats');
-    const srcs = Object.entries(d.sources || {});
-    $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
-    $('newsDetail').innerHTML = srcs.length
-      ? srcs.map(([k, v]) => `${k}: <b>${v.rows}</b>条/${v.days}日(${v.first || '--'}~${v.last || '--'})`).join(' · ')
-      : '--';
-  } catch (e) { $('newsStat').textContent = e.message; }
+    for (let i = 0; i < 450; i++) {                 // 每 2 秒看一次, 最多等 15 分钟
+      await newsSleep(2000);
+      let d;
+      try { d = await api('/admin/api/macro/news/stats'); }
+      catch (e) { continue; }                                     // 这一轮没取到, 下一轮再看
+      const r = d.last_run;
+      if (r && r.status !== 'running' && r.id > before) {         // 这次点击之后跑完的那个任务
+        newsRender(d);
+        $('newsMsg').textContent = r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
+        return;
+      }
+      if (!posted && i >= 2 && !(r && r.status === 'running')) {  // 没入上队, 也没有正在跑的同类任务: 不再等
+        $('newsMsg').textContent = err;
+        return;
+      }
+    }
+    $('newsMsg').textContent = '⏳ 还在排队或运行; 结束后点页面上的「刷新」';
+  } finally {
+    $('btnNewsInc').disabled = false;
+  }
 }
 $('btnNewsInc').onclick = async () => {
-  // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
   $('newsMsg').textContent = '⏳ 已入队…';
-  try { const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
-    body: JSON.stringify({mode: 'incremental'})});
+  let posted = false, err = '';
+  try {
+    // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
+    const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
+      body: JSON.stringify({mode: 'incremental'})});
+    posted = true;
     $('newsMsg').textContent = r.msg;
     poll(true);                          // 任务中心即时可见
-    setTimeout(loadNewsStat, 20000);     // 完成后刷新抓取卡
-  } catch (e) { $('newsMsg').textContent = e.message; }
+  } catch (e) { err = e.message; $('newsMsg').textContent = err; }
+  newsWait(newsDoneId, posted, err);     // 同一个任务正在跑而被拒入队时, 也等它结束
 };
 $('btnNewsBackfill').onclick = async () => {
   if (!confirm('全史回补(2018起, 海量日较慢, 异步入队)?')) return;
