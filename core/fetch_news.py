@@ -289,8 +289,7 @@ def _field(obj, path: str, kind):
             raise RuntimeError(f"接口返回的结构变了(没有 {'.'.join(seen)})")
         cur = cur[name]
     if not isinstance(cur, kind):
-        want = " / ".join(k.__name__ for k in kind) if isinstance(kind, tuple) else kind.__name__
-        raise RuntimeError(f"接口返回的结构变了({path} 的类型变了(要 {want}, 得到 {type(cur).__name__}))")
+        raise RuntimeError(f"接口返回的结构变了({path} 的类型变了(要 {kind.__name__}, 得到 {type(cur).__name__}))")
     return cur
 
 
@@ -312,13 +311,14 @@ def _em_page(cursor):
 
 
 def _em_cursor(js):
-    """东财翻页用的游标(data.sortEnd)→ "" = 接口回了空的(到头了) / None = 接口没回这一项, 或者类型不对。
+    """东财翻页用的游标(data.sortEnd)→ "" = 到头了(接口回的是空值) / None = 接口没回这一项, 或者类型不对。
     它只在往前翻页时用得到, 所以不在这里报错: 不往前翻时这一页照常入库(不能因为游标一改名, 把已经解析好的
-    200 条也丢掉); 要往前翻时翻不下去, 由 pull_flash 如实报"""
-    end = js["data"].get("sortEnd")
-    if "sortEnd" not in js["data"]:
+    200 条也丢掉); 要往前翻、又还没接上时翻不下去, 由 pull_flash 如实报"""
+    data = js["data"]
+    if "sortEnd" not in data:
         return None
-    if end is None or end == "":
+    end = data["sortEnd"]
+    if end is None or end == "" or end == 0:
         return ""
     return str(end) if isinstance(end, (str, int)) and not isinstance(end, bool) else None
 
@@ -402,8 +402,8 @@ def pull_flash(src: str, path=None, since=None) -> dict:
         if part:
             out["oldest"] = part if out["oldest"] is None or part < out["oldest"] else out["oldest"]
         reached = out["before"] is None or (part is not None and part <= out["before"])
-        if nxt is None:                      # 东财没回翻页用的游标: 不往前翻时用不到它; 要往前翻就翻不下去, 如实报一句
-            if chase:
+        if nxt is None:                      # 东财没回翻页用的游标: 不往前翻、或者这一页已经接上了, 都用不到它; 否则翻不下去, 如实报一句
+            if chase and not reached:
                 out["error"] = "接口没有回翻页用的游标(data.sortEnd)"
             break
         if not chase or reached or not got or nxt == key:   # 不往前翻 / 接上了 / 接口没有更早的了 / 不认游标(回的还是同一页)
@@ -604,8 +604,9 @@ def refresh(path=None, backfill: bool = True) -> dict:
     cnt = {src: _count(res[src], src) for src in FLASH}          # 取不到 / 中途出错的来源在这里打印一行
     # D1-31: 「本次增量」行 — _summary是库存快照, 曾以"major_news: 66330行"
     # 混在增量日志流里被误读为本次拉了6万条(用户实测困惑)
-    print(f"[news] 本次增量: major_news +{mn['added']}行 · em +{cnt[SRC_EM] or 0} · "
-          f"sina +{cnt[SRC_SINA] or 0} · ths +{cnt[SRC_THS] or 0}")
+    added = {src: max(n, 0) for src, n in cnt.items()}            # 取失败的那一路 _count 回 -1: 行里写 +0
+    print(f"[news] 本次增量: major_news +{mn['added']}行 · em +{added[SRC_EM]} · "
+          f"sina +{added[SRC_SINA]} · ths +{added[SRC_THS]}")
     return res
 
 

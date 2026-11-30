@@ -519,11 +519,14 @@ def test_a_changed_response_shape_is_a_failure_for_every_feed(db, monkeypatch):
 
 def test_em_cursor_is_only_needed_when_paging(db, monkeypatch):
     """东财翻页用的游标(data.sortEnd)只在往前翻页时用得到: 接口没回它(或者类型不对)时, 不往前翻就照常把这一页入库;
-    要往前翻就翻不下去, 如实报一句。353b0a2 把它定成了必需字段: 游标一改名, 已经解析好的 200 条也跟着丢掉
-    (独立评审的意见)"""
-    for i, extra in enumerate(({}, {"sortEnd": {"a": 1}}, {"sortEnd": ["x"]})):      # 没回游标 / 类型不对
-        body = {"data": dict({"fastNewsList": [{"title": f"条目还在{i}", "showTime": "2026-11-30 09:00:00",
+    要往前翻、又还没接上, 才翻不下去, 如实报一句(这一页已经接上了就不多这一句)。353b0a2 把它定成了必需字段:
+    游标一改名, 已经解析好的 200 条也跟着丢掉(独立评审的意见)"""
+    def page(i, extra):
+        return {"data": dict({"fastNewsList": [{"title": f"条目还在{i}", "showTime": "2026-11-30 09:00:00",
                                                 "summary": "摘要", "code": f"202611300{i}"}]}, **extra)}
+
+    for i, extra in enumerate(({}, {"sortEnd": {"a": 1}}, {"sortEnd": ["x"]})):      # 没回游标 / 类型不对
+        body = page(i, extra)
         get = _fake_get(monkeypatch, _EM_URL={"": body})
         res = FN.pull_flash(FN.SRC_EM, db)                         # 默认不往前翻: 照常入库
         assert (res["pages"], res["raw"], res["added"], res["error"], res["joined"]) == (1, 1, 1, None, True), res
@@ -536,6 +539,17 @@ def test_em_cursor_is_only_needed_when_paging(db, monkeypatch):
         assert FN._flash_line(FN.SRC_EM, res) == (
             "东财快讯: +0 行 · ⚠ 往前翻页时出错(接口没有回翻页用的游标(data.sortEnd)), 只补到 2026-11-30 09:00:00, "
             "与库里原有的 2026-11-29 00:00:00 之间可能还有缺口 · 至 2026-11-30 09:00:00", False), res
+        # 这一页已经接上了(最早的一条不晚于要接上的时刻): 本来就不用再翻, 没有游标也不算事
+        _fake_get(monkeypatch, _EM_URL={"": body})
+        res = FN.pull_flash(FN.SRC_EM, db, since="2026-11-30 10:00:00")
+        assert (res["pages"], res["error"], res["joined"]) == (1, None, True), res
+        assert FN._flash_line(FN.SRC_EM, res) == ("东财快讯: +0 行 · 至 2026-11-30 09:00:00", False), res
+    # 接口回了空的游标(0 / null / "")= 到头了: 不再翻页, 也不算出错
+    for i, extra in enumerate(({"sortEnd": 0}, {"sortEnd": None}, {"sortEnd": ""})):
+        get = _fake_get(monkeypatch, _EM_URL={"": page(10 + i, extra)})
+        res = FN.pull_flash(FN.SRC_EM, db, since="2026-11-29 00:00:00")
+        assert (res["pages"], res["added"], res["error"]) == (1, 1, None), (extra, res)
+        assert len(get.calls) == 1, f"{extra}: 空的游标是「到头了」, 不能拿它当游标再去翻一页"
 
 
 def test_times_with_a_fractional_or_offset_suffix_are_still_accepted(db, monkeypatch):
@@ -641,6 +655,20 @@ def test_refresh_returns_a_result_per_source(db, monkeypatch, capsys):
     assert res["latest"] == {FN.SRC_MN: None, FN.SRC_EM: "2026-11-29 23:26:38", FN.SRC_SINA: "2026-11-29 23:39:14", FN.SRC_THS: None}
     out = capsys.readouterr().out
     assert "本次增量: major_news +5行 · em +3 · sina +17 · ths +0" in out
+
+
+def test_refresh_increment_line_never_shows_minus_one(db, monkeypatch, capsys):
+    """refresh() 打给服务日志的「本次增量」那一行: 某一路取失败时 _count 回 -1, 行里要写 +0, 不能写成「+-1」
+    (「空页算失败」统一口径之后, 空页也会走到这里; 第一页就没取到的情形以前就会打出「+-1」)"""
+    _fake_refresh(monkeypatch,
+                  {FN.SRC_EM: _res(added=2, fetched=2, raw=2, pages=1),
+                   FN.SRC_SINA: _res(added=0, fetched=0, raw=0, pages=1),            # 回空页: 这一路取失败
+                   FN.SRC_THS: _res(error="RuntimeError: 连接超时", joined=False)},   # 第一页就没取到
+                  {0: 1, 1: 0, 2: 0})
+    FN.refresh(db, backfill=False)
+    out = capsys.readouterr().out
+    assert "[news] ✗ 新浪快讯: 接口回的是空页" in out and "[news] ✗ 同花顺快讯: 没取到 — RuntimeError: 连接超时" in out, out
+    assert [ln for ln in out.splitlines() if "本次增量" in ln] == ["[news] 本次增量: major_news +1行 · em +2 · sina +0 · ths +0"], out
 
 
 def test_refresh_backfill_false_reports_rate_limit(db, monkeypatch):
@@ -796,18 +824,20 @@ def _ok_refresh(path=None, backfill=True):
 
 
 def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app, monkeypatch):
-    """点「增量拉取」的接口回一个入队序号 seq; 之后查状态时带上它(?seq=), 接口回「这一个任务现在的状态」ticket:
-    "queued" 还在排队 / "running" 在跑 / "done" "fail" 跑完了 / 空 = 这个序号在本进程里既没在排队也没跑过
-    (多半是服务重启过 — 排队的任务是内存里的)。页面靠它认「哪一个任务才是这次点击的」, 不用页面记的编号、
+    """点「增量拉取」的接口回一个凭据 seq(本进程的标识-入队序号); 之后查状态时带上它(?seq=), 接口回「这一个任务
+    现在的状态」ticket: "queued" 还在排队 / "running" 在跑 / "done" "fail" 跑完了 / 空 = 这个序号在本进程里既没在排队
+    也没跑过(多半是服务重启过 — 排队的任务是内存里的)。页面靠它认「哪一个任务才是这次点击的」, 不用页面记的编号、
     不拿钟去比(353b0a2 之后的评审意见)"""
     from server import jobs as J
     monkeypatch.setattr(FN, "refresh", _ok_refresh)
     c = server_app["client"]
     stats = "/admin/api/macro/news/stats"
     seq = c.post("/admin/api/macro/news/fetch", json={"mode": "incremental"}).get_json().get("seq")
-    assert isinstance(seq, int), seq
+    assert isinstance(seq, str) and re.fullmatch(r"[0-9a-f]+-\d+", seq), seq
     assert c.get(f"{stats}?seq={seq}").get_json()["ticket"] == "queued"
     assert "ticket" not in c.get(stats).get_json()                # 没带序号: 不多这一项
+    other = f"0-{seq.partition('-')[2]}"                          # 别的进程发的、同号的凭据: 不认
+    assert c.get(f"{stats}?seq={other}").get_json()["ticket"] is None
 
     def run_queued():                                             # 工作线程取走它、跑完
         with server_app["app"].app_context():
@@ -821,25 +851,49 @@ def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app,
     seq2 = c.post("/admin/api/macro/news/fetch", json={"mode": "incremental"}).get_json()["seq"]
     run_queued()
     assert c.get(f"{stats}?seq={seq2}").get_json()["ticket"] == "fail"
-    assert c.get(f"{stats}?seq={seq2 + 1000}").get_json()["ticket"] is None      # 从没入过队的序号
+    never = f"{J._BOOT}-{int(seq2.partition('-')[2]) + 1000}"
+    assert c.get(f"{stats}?seq={never}").get_json()["ticket"] is None      # 从没入过队的序号
+    assert c.get(f"{stats}?seq=abc").get_json()["ticket"] is None         # 不像一个凭据的: 也是空
+
+
+def test_a_credential_from_the_previous_process_is_not_mistaken_for_a_new_job(server_app, monkeypatch):
+    """服务重启之后入队序号从头数: 页面手里上一个进程发的凭据, 不能被新进程里同号的任务冒认
+    (独立评审指出的边界: 同一段等待里重启了两次, 新进程启动补跑又正好发到同一个号, 页面会跟着别人的任务等下去)"""
+    import itertools
+    from server import jobs as J
+    old, new = [], []
+    J.enqueue("news_inc", lambda append: 0, target="宏观新闻·增量", seq_out=old)
+    monkeypatch.setattr(J, "_BOOT", J._BOOT + "d")                # 模拟服务重启: 新进程, 内存里的登记都是空的
+    monkeypatch.setattr(J, "_q_seq", itertools.count(int(old[0].partition("-")[2])))   # 新进程里序号正好又发到同一个号
+    while not J._q.empty():
+        J._q.get_nowait()
+    J._queue_log.clear()
+    J._seq_jobs.clear()
+    J.enqueue("news_inc", lambda append: 0, target="宏观新闻·增量", seq_out=new)
+    assert new[0] != old[0] and new[0].partition("-")[2] == old[0].partition("-")[2], (old, new)   # 同一个号, 不同的进程
+    assert J.ticket(new[0]) == "queued"
+    assert J.ticket(old[0]) is None, "上一个进程发的凭据: 这个进程里没有它, 不能被同号的新任务冒认"
 
 
 def test_ticket_of_a_job(server_app, monkeypatch):
-    """jobs.enqueue(…, ticket=[…]) 把入队序号交给调用方; jobs.ticket(序号) 在任务的整个生命周期里都说得准:
-    排队中 → 在跑(任务体执行期间查也是「在跑」, 不是「没这个任务」) → 跑完(成功 / 失败)。
-    任务行没建成(库出错)之后不能永远说它在跑; 服务重启过(内存里的队列和登记都没了)是空"""
+    """jobs.enqueue(…, seq_out=[…]) 把凭据(本进程的标识-入队序号)交给调用方; jobs.ticket(凭据) 在任务的整个生命周期里
+    都说得准: 排队中 → 在跑(任务体执行期间查也是「在跑」, 不是「没这个任务」) → 跑完(成功 / 失败)。
+    任务行没建成、任务收尾没落进库(库出错)之后不能永远说它在跑; 服务重启过(内存里的队列和登记都没了)是空;
+    请求线程查状态的两步之间任务恰好从排队变成在跑、或者序号被挤出登记, 也不能回成「没跑」、不能抛异常"""
+    import collections
+    from sqlalchemy.orm import Session
     from server import jobs as J
     from server import db as _db
     from server.models import Job
-    ticket, seen = [], []
+    seq_out, seen = [], []
 
     def fn(append):
-        seen.append(J.ticket(ticket[0]))                         # 任务体执行期间: 这个序号是「在跑」
+        seen.append(J.ticket(seq_out[0]))                          # 任务体执行期间: 这个序号是「在跑」
         append("做完了")
         return 0
-    ok, _msg = J.enqueue("news_inc", fn, target="宏观新闻·增量", ticket=ticket)
-    seq = ticket[0]
-    assert ok and isinstance(seq, int) and J.ticket(seq) == "queued"
+    ok, _msg = J.enqueue("news_inc", fn, target="宏观新闻·增量", seq_out=seq_out)
+    seq = int(seq_out[0].partition("-")[2])                        # 凭据里的入队序号(登记簿 / 登记表用的是它)
+    assert ok and seq_out[0] == f"{J._BOOT}-{seq}" and J.ticket(seq_out[0]) == "queued"
 
     def run():
         with server_app["app"].app_context():
@@ -848,10 +902,14 @@ def test_ticket_of_a_job(server_app, monkeypatch):
     with server_app["app"].app_context():                        # 任务跑完之后 ticket() 要查任务表, 得有应用上下文(接口里本来就有)
         jid = J._seq_jobs[seq]
         row = _db.session.get(Job, jid)
-        assert (row.kind, row.status, seen, J.ticket(seq)) == ("news_inc", "done", ["running"], "done")
+        assert (row.kind, row.status, seen, J.ticket(seq_out[0])) == ("news_inc", "done", ["running"], "done")
+    # 起跑了、任务表里的行还没建成的那一下(几毫秒的窗口): 页面正好在这时查, 不能说它「没跑」
+    J._seq_jobs[seq] = None
+    with server_app["app"].app_context():
+        assert J.ticket(seq_out[0]) == "running", "刚起跑、行还没建成: 要说它在跑"
 
-    ticket2 = []
-    J.enqueue("news_inc", fn, target="宏观新闻·增量", ticket=ticket2)
+    out2 = []
+    J.enqueue("news_inc", fn, target="宏观新闻·增量", seq_out=out2)
 
     class Broken:
         def __init__(self, *a, **k):
@@ -859,14 +917,119 @@ def test_ticket_of_a_job(server_app, monkeypatch):
     with monkeypatch.context() as m:                              # 只在这一段里让「建任务行」失败
         m.setattr("server.models.Job", Broken)
         run()
-    assert J.ticket(ticket2[0]) is None, "任务行没建成: 这个序号查出来必须是空, 不能永远「在跑」"
-    # 起跑了、任务表里的行还没建成的那一下(几毫秒的窗口): 页面正好在这时查, 不能说它「没跑」
-    J._seq_jobs[seq] = None
+    assert J.ticket(out2[0]) is None, "任务行没建成: 这个序号查出来必须是空, 不能永远「在跑」"
+
+    # 任务收尾没落进库(任务表里的那一行会一直停在「运行中」): 不能让页面照着它一直等
+    late, fail_now = [], {"on": False}
+    real_commit = Session.commit
+
+    def commit(self):
+        if fail_now["on"]:
+            raise RuntimeError("disk I/O error")
+        real_commit(self)
+
+    def fn_late(append):
+        append("做完了")
+        fail_now["on"] = True                                     # 从这以后的提交都会失败(收尾那一次就是)
+        return 0
+    J.enqueue("news_inc", fn_late, target="宏观新闻·增量", seq_out=late)
+    with monkeypatch.context() as m:
+        m.setattr(Session, "commit", commit)
+        run()
     with server_app["app"].app_context():
-        assert J.ticket(seq) == "running", "刚起跑、行还没建成: 要说它在跑"
+        stuck = Job.query.order_by(Job.id.desc()).first()
+    assert stuck.status == "running", f"前提: 任务表里的那一行停在了「运行中」(实际 {stuck.status})"
+    assert J.ticket(late[0]) is None, "任务收尾没落进库: 这个序号查出来也必须是空, 不能一直说它在跑"
+
+    # 请求线程查状态的两步之间, 工作线程恰好把这个任务从排队改成在跑(先登记「起跑了」, 再改登记簿): 不能回成「没跑」
+    out4 = []
+    J.enqueue("news_inc", fn, target="宏观新闻·增量", seq_out=out4)
+    seq4 = int(out4[0].partition("-")[2])
+
+    class FlipOnScan(collections.deque):
+        """请求线程一开始扫登记簿, 工作线程就动手"""
+        def __iter__(self):
+            J._seq_jobs[seq4] = None
+            for e in collections.deque.__iter__(self):
+                if e.get("seq") == seq4:
+                    e["state"] = "running"
+            return collections.deque.__iter__(self)
+    with monkeypatch.context() as m:
+        m.setattr(J, "_queue_log", FlipOnScan(J._queue_log))
+        assert J.ticket(out4[0]) == "running", "任务已经起跑了, 不能说它「没跑」"
+
+    # 请求线程刚查完「在不在」, 工作线程恰好把这个序号从登记里挤掉了: 查状态这一下不能抛异常
+    class EvictOnScan(dict):
+        def __contains__(self, key):
+            hit = dict.__contains__(self, key)
+            if hit:
+                dict.pop(self, key)
+            return hit
+    with monkeypatch.context() as m:
+        m.setattr(J, "_seq_jobs", EvictOnScan(J._seq_jobs))
+        assert J.ticket(out4[0]) == "running"
     J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
     J._seq_jobs.clear()
-    assert J.ticket(seq) is None and J.ticket(ticket2[0]) is None
+    assert J.ticket(seq_out[0]) is None and J.ticket(out2[0]) is None and J.ticket(late[0]) is None
+
+
+def test_queue_log_is_read_from_a_copy_while_other_threads_append(server_app, monkeypatch):
+    """请求线程和工作线程读登记簿(任务中心的轮询、页面查任务状态走 queue_snapshot; 入队去重、调度器的排队判断、
+    工作线程起跑 / 收尾时改登记条目也都要扫一遍)时, 别的线程正在往里追加: 不能抛「deque mutated during iteration」—
+    在工作线程里抛的话这个任务会被丢掉、它的登记条目永远停在「排队中」。逐个取的写法会抛(探针实测: 一个线程不停追加,
+    3 秒里抛 85 次); 先 list() 一步拷完再筛就不会"""
+    import collections
+    import threading
+    import time
+    from server import jobs as J
+    log = collections.deque(maxlen=40)
+    monkeypatch.setattr(J, "_queue_log", log)
+    stop = threading.Event()
+
+    def appender():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            log.append({"seq": i, "kind": "noop", "target": "t", "state": "queued"})
+    t = threading.Thread(target=appender, daemon=True)
+    t.start()
+    calls = 0
+    try:
+        t0 = time.time()
+        while time.time() - t0 < 0.5:
+            calls += 1
+            assert len(J.queue_snapshot()) == 40, "登记簿一直是满的: 筛出来应当是 40 条"
+            J.enqueue("noop", lambda append: 0, target=f"x{calls}")     # 队列满了之后它在去重那一步就返回, 照样要扫一遍登记簿
+            J._set_log_state("none", "t", "queued", "running")          # 工作线程起跑 / 收尾时改登记簿里的那一条
+            assert J._waiting_in_queue(["none"]) is False               # 调度器判断某类任务是不是已经排着
+    finally:
+        stop.set()
+        t.join()
+        while not J._q.empty():
+            J._q.get_nowait()
+    assert calls > 1000, calls
+
+
+def test_stats_reads_the_job_state_before_the_numbers(server_app, db, monkeypatch):
+    """状态接口先读「这一个任务现在的状态」、再读卡片的数字。反过来的话, 请求正好跨在任务收尾的那几十毫秒上 —
+    数字是任务最后一次提交之前的、任务状态已经是「成功」— 页面会拿着旧数字显示「✓ 数字已刷新」
+    (第四轮评审发现)"""
+    from server import jobs as J
+    from server import db as _db
+    from server.models import Job
+    FN.ensure_db(db)                                               # 库要在, 接口才会去读各来源的数字
+    with server_app["app"].app_context():
+        job = Job(kind="news_inc", target="宏观新闻·增量", trigger="manual", status="done", rc=0,
+                  started_at=dt.datetime(2026, 12, 1, 10, 30))
+        _db.session.add(job)
+        _db.session.commit()
+        J._seq_jobs[7] = job.id
+    order = []
+    real_ticket, real_sync = J.ticket, FN.sync_map
+    monkeypatch.setattr(J, "ticket", lambda seq: (order.append("任务状态"), real_ticket(seq))[1])
+    monkeypatch.setattr(FN, "sync_map", lambda path=None, con=None: (order.append("卡片数字"), real_sync(con=con))[1])
+    r = server_app["client"].get(f"/admin/api/macro/news/stats?seq={J._BOOT}-7").get_json()
+    assert order == ["任务状态", "卡片数字"] and r["ticket"] == "done", order
 
 
 def test_news_stats_read_last_pull_even_when_the_row_counts_fail(server_app, db, monkeypatch):

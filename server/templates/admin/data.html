@@ -816,7 +816,7 @@ async function loadNewsStat() {
   catch (e) { $('newsStat').textContent = e.message; }
 }
 const newsSleep = ms => new Promise(r => setTimeout(r, ms));
-// 等这次点击对应的那一个任务结束。哪一个才是「这一次的」: 入队接口回一个入队序号(这一个进程发给这一次入队的), 之后
+// 等这次点击对应的那一个任务结束。哪一个才是「这一次的」: 入队接口回一个凭据(本进程的标识-入队序号; 这一个进程发给这一次入队的), 之后
 // 每次查状态都带着它, 接口回「这一个任务现在的状态」(排队中 / 在跑 / 成功 / 失败 / 空 = 既不在排队也没跑过 —
 // 多半是服务重启过, 排队的任务是内存里的)。靠它认: 不靠页面记的任务编号(页面在任务运行中打开、或者加载时接口
 // 出过错, 记下的就不可靠), 也不拿钟去比(浏览器的钟和服务器的钟有偏差、系统时钟被调整, 都会认错)。
@@ -874,7 +874,7 @@ async function newsWait(posted, seq) {
 }
 $('btnNewsInc').onclick = async () => {
   $('btnNewsInc').disabled = true;                  // 先禁用再入队: 连点两下也只入队一次、只有一轮等待
-  let posted = false, seq;                          // seq: 入队序号(接口给的)。接口没回的话认不出这一次的任务, 不等
+  let posted = false, seq;                          // seq: 入队凭据(接口给的, 页面原样带回)。接口没回的话认不出这一次的任务, 不等
   try {
     // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
     const r = await api('/admin/api/macro/news/fetch', {method: 'POST',

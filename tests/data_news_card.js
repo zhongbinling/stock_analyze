@@ -4,7 +4,8 @@
 // 起因(2026-11-30 用户反馈): 点了「增量拉取」, 卡片上的日期还停在 11-27。原先的写法是点击后固定第 20 秒刷新一次卡片,
 // 而任务要 20 ~ 30 秒(三路快讯最后才写库), 刷新时数据还没进库, 之后也不再刷新。所以这里重点验:
 // 任务没结束之前卡片不动、结束后才刷新并给出结论 — 并且认得出「哪一个任务才是这一次点击的」:
-//   · 入队接口回一个入队序号 seq; 之后每次查状态都带着它(?seq=), 接口回「这一个任务现在的状态」ticket:
+//   · 入队接口回一个凭据 seq(服务进程的标识-入队序号, 页面原样带回); 之后每次查状态都带着它(?seq=),
+//     接口回「这一个任务现在的状态」ticket:
 //     queued 排队中 / running 在跑 / done、fail 跑完了 / null 这个序号既不在排队也没跑过(多半是服务重启过)。
 //     任务很快就结束(断网时每一路都秒失败)也认得出; 状态里最新的那个任务是以前跑完的不会被认错;
 //     服务重启把排队的任务弄丢了, 下一次查询就如实说; 排在别的任务后面时按钮旁也如实说;
@@ -58,7 +59,7 @@ const AFTER = () => {
   return {total: total(s), last_pull: '2026-11-29 23:39:52', last_fetch: '2026-11-29 23:39:24', sources: s, last_run: clone(RUN_DONE)};
 };
 const FAILED_RUN = () => Object.assign(AFTER(), {last_run: clone(RUN_FAIL)});
-const OK = {ok: true, msg: '已加入队列 — 进度与结果见任务中心', seq: 573};      // 入队接口的返回: seq = 入队序号
+const OK = {ok: true, msg: '已加入队列 — 进度与结果见任务中心', seq: '3f9a1b0c-573'};   // 入队接口的返回: seq = 凭据(服务进程的标识-入队序号)
 const E = new Error('HTTP 502');                       // 一次出错的查询
 /** 带上「这一次入队的任务现在的状态」(接口在 ?seq= 时多回的那一项) */
 const withTicket = (o, state) => Object.assign(o, {ticket: state});
@@ -96,8 +97,8 @@ function open(o) {
   const api = async (url, opts) => {
     url = String(url);
     const [base, query] = url.split('?');
-    calls.push({url, base, seq: query ? Number(query.replace(/^\D+/, '')) : null, method: (opts && opts.method) || 'GET',
-                body: opts && opts.body});
+    calls.push({url, base, seq: query ? decodeURIComponent(query.replace(/^seq=/, '')) : null,
+                method: (opts && opts.method) || 'GET', body: opts && opts.body});
     if (url === '/admin/api/jobpoll') {
       const j = o.poll[Math.min(np++, o.poll.length - 1)];
       return clone(typeof j === 'function' ? j() : j);
@@ -224,7 +225,7 @@ function test(name, fn) { out.push((async () => {
     assert(card(Q) === 'x_flash: <b>3</b>条/2日(--~--)', card(Q));
   });
 
-  test('点「增量拉取」: 立刻发出入队请求(不用先等任何查询); 之后每次查状态都带着入队序号; 任务没结束之前卡片上的数字一个都不变', async () => {
+  test('点「增量拉取」: 立刻发出入队请求(不用先等任何查询); 之后每次查状态都带着入队凭据; 任务没结束之前卡片上的数字一个都不变', async () => {
     const flag = {done: false};
     const P = open({stats: [BEFORE(), seq => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
@@ -238,7 +239,7 @@ function test(name, fn) { out.push((async () => {
     assert(P.calls[a.i].method === 'POST' && JSON.parse(P.calls[a.i].body).mode === 'incremental', '入队请求的参数');
     assert(a.pre === 1, `入队之前只有页面加载那 1 次查询(点击即入队), 实际 ${a.pre} 次`);
     assert(a.after.length === 3, `入队之后每 2 秒查一次, 这时查了 3 次, 实际 ${a.after.length} 次`);
-    assert(a.after.every(c => c.url === `${STATS}?seq=573`), '查状态时带着入队序号');
+    assert(a.after.every(c => c.url === `${STATS}?seq=${OK.seq}`), '查状态时原样带着入队凭据');
     assert(P.calls.slice(a.i + 1, a.i + 4).some(c => c.url === 'poll'), '任务中心要立刻刷新一次');
     assert(P.nStats() < 20, '等的时候不该空转');
   });

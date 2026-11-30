@@ -186,6 +186,8 @@ def queue_size() -> int:
 # 任务运行中心: 排队登记簿(镜像内存队列, deque快照) + 暂停开关 + 心跳
 _queue_log = collections.deque(maxlen=40)      # 入队序号→条目
 _q_seq = itertools.count(1)
+_BOOT = format(int(time.time()), "x") + format(os.getpid() & 0xFFFF, "04x")   # 本进程的标识(启动时刻 + 进程号): 入队序号每个进程都从头数, 交给页面的凭据要拼上它, 上一个进程发的才不会被认成新任务
+_MISSING = object()
 _seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 建不成是 -1)
 _SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
@@ -193,15 +195,16 @@ HEARTBEAT_FILE = ROOT / "data" / "task_heartbeat.json"
 _HEARTBEAT_TTL = 900                           # 心跳有效期(秒): 超时视为进程已死
 
 
-def enqueue(kind, fn, target="", trigger="manual", _force=False, ticket=None):
+def enqueue(kind, fn, target="", trigger="manual", _force=False, seq_out=None):
     """入队; 返回 (ok, msg) — 登记簿同步记录(kind/target/序号/时间)
     D1-30: 同(kind,target)去重 — queued/running态的重复入队直接拒。
     曾致冲突: 手动补全与定时链叠加时同任务连跑两遍(全史回补类白烧
     一轮限频调用); 完成态(done)不拦 — 失败重跑/定时重入不受影响。
     _force: 跳过去重 — 仅供任务自身的"让道续排"(运行中给自己排后续片,
-    此时自己的登记簿条目必为running, 见 /api/ai/analyze-all)。"""
+    此时自己的登记簿条目必为running, 见 /api/ai/analyze-all)。
+    seq_out: 给了一个列表的话, 入队成功后把这一次的凭据放进去 — 调用方(页面)凭它认「哪一个任务才是我这次入队的」(见 ticket)"""
     if not _force:
-        for e in _queue_log:
+        for e in list(_queue_log):               # 先拷一份再扫: 两个请求同时入队时, 一个在扫、一个在追加
             if (e.get("kind") == kind and e.get("target") == target
                     and e.get("state") in ("queued", "running")):
                 st = "运行" if e.get("state") == "running" else "排队"
@@ -215,33 +218,44 @@ def enqueue(kind, fn, target="", trigger="manual", _force=False, ticket=None):
                        "trigger": trigger,
                        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                        "state": "queued"})
-    if ticket is not None:                       # 把这一次的入队序号交给调用方: 页面凭它认「哪一个任务才是我这次入队的」(见 ticket)
-        ticket.append(seq)
+    if seq_out is not None:                      # 把这一次的凭据交给调用方: 页面凭它认「哪一个任务才是我这次入队的」(见 ticket)
+        seq_out.append(f"{_BOOT}-{seq}")
     return True, "已加入队列"
 
 
-def ticket(seq):
-    """入队序号 → 它那个任务现在的状态: "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 /
-    None = 这个序号在本进程里既没在排队也没跑过(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
-    起跑了但任务表里的行没建成也是 None)。
-    给页面认「哪一个任务才是我这次入队的」用 — 入队接口把序号回给页面, 页面查状态时带上它。
-    靠它而不是靠时间或页面记的编号: 序号是这一个进程发给这一次入队的, 不会认错。"""
-    if seq in _seq_jobs:
-        jid = _seq_jobs[seq]
-        if jid is None:
-            return "running"
-        if jid < 0:
-            return None
-        from server.models import Job
-        row = db.session.get(Job, jid)
-        return row.status if row is not None else None
-    return "queued" if any(e.get("seq") == seq and e.get("state") == "queued" for e in _queue_log) else None
+def ticket(t):
+    """入队凭据(本进程的标识-入队序号, enqueue 交给调用方的那个)→ 它那个任务现在的状态:
+    "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 /
+    None = 这个任务在本进程里既没在排队也没跑过(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
+    起跑了但任务表里的行没建成、或者收尾没落进库, 也是 None; 不是本进程发的凭据同样不认)。
+    给页面认「哪一个任务才是我这次入队的」用 — 入队接口把凭据回给页面, 页面查状态时带上它。
+    靠它而不是靠时间或页面记的编号: 凭据是这一个进程发给这一次入队的, 不会认错。
+    先看登记簿里是不是还排着队, 再看登记: 工作线程是先登记「起跑了」、再去改登记簿的 —
+    顺序反过来的话, 请求正好夹在这两步之间会把一个刚起跑的任务说成「没跑」"""
+    boot, _, num = str(t).partition("-")
+    if not num.isdigit() or boot != _BOOT:       # 不像一个凭据, 或者不是本进程发的
+        return None
+    seq = int(num)
+    if any(e.get("seq") == seq for e in queue_snapshot()):
+        return "queued"
+    jid = _seq_jobs.get(seq, _MISSING)           # 一步取: 分成「在不在」和「取值」两步的话, 中间被工作线程挤出会抛异常
+    if jid is _MISSING:
+        return None
+    if jid is None:
+        return "running"
+    if jid < 0:
+        return None
+    from server.models import Job
+    row = db.session.get(Job, jid)
+    return row.status if row is not None else None
 
 
 def queue_snapshot() -> list:
     """排队簿快照: 仅queued态(登记簿生命周期 queue→running→done 由
-    _execute驱动; 旧版running_kinds过滤会误吞同kind+target的后续排队条)"""
-    return [e for e in _queue_log if e.get("state") == "queued"]
+    _execute驱动; 旧版running_kinds过滤会误吞同kind+target的后续排队条)
+    先 list() 一步拷完再筛: 这是在请求线程里跑的, 别的线程这会儿可能正往登记簿里追加 —
+    一边逐个取一边被追加会抛「deque mutated during iteration」(接口 500)"""
+    return [e for e in list(_queue_log) if e.get("state") == "queued"]
 
 
 def heartbeat(name: str):
@@ -318,6 +332,16 @@ def is_paused() -> bool:
     return _paused["on"]
 
 
+def _set_log_state(kind, target, state, new):
+    """登记簿里这个任务的那一条: 把状态从 state 改成 new(只动内存)。
+    先拷一份再扫: 这是在工作线程里跑的, 请求线程这会儿可能正往登记簿里追加 —
+    一边逐个取一边被追加会抛「deque mutated during iteration」, 那样这一条就永远停在「排队中」, 同类任务再也入不了队"""
+    for e in list(_queue_log):
+        if e.get("state") == state and e["kind"] == kind and e["target"] == target:
+            e["state"] = new
+            return
+
+
 def _execute(item):
     """执行单个任务。D1-30r结构约束:
     - 登记簿条目(queued→running→done)必须无条件终结 — 去重依赖状态机,
@@ -329,10 +353,7 @@ def _execute(item):
         _seq_jobs[seq] = None
         while len(_seq_jobs) > _SEQ_KEEP:
             _seq_jobs.popitem(last=False)
-    for e in _queue_log:                       # 任务运行中心: 消费登记簿条目
-        if e.get("state") == "queued" and e["kind"] == item["kind"]                 and e["target"] == item["target"]:
-            e["state"] = "running"
-            break
+    _set_log_state(item["kind"], item["target"], "queued", "running")     # 任务运行中心: 消费登记簿条目
     t0 = time.time()
     lines = []
     _prog = re.compile(r"\[(\d+)/(\d+)\]")           # D1-10 U2: 从日志 [n/N] 解析进度
@@ -365,11 +386,7 @@ def _execute(item):
             pass                 # 报错append也炸(DB故障): 不再向外抛
         rc = 1
     finally:
-        for e in _queue_log:       # 必终结: 去重死锁防线(纯内存操作不炸)
-            if (e.get("state") == "running" and e["kind"] == item["kind"]
-                    and e["target"] == item["target"]):
-                e["state"] = "done"
-                break
+        _set_log_state(item["kind"], item["target"], "running", "done")   # 必终结: 去重死锁防线(纯内存操作不炸)
     if seq is not None and _seq_jobs.get(seq) is None:   # 起跑了但任务行没建成(库出错): 不能让页面一直以为它在跑
         _seq_jobs[seq] = -1
     if job is not None:
@@ -382,6 +399,8 @@ def _execute(item):
             db.session.commit()
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
+            if seq is not None:                             # 任务表里的那一行会一直停在「运行中」: 别让页面照着它一直等
+                _seq_jobs[seq] = -1
         if item["kind"] == "update":
             _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
 
@@ -991,7 +1010,7 @@ def _handled_since(kinds, since, target=None, target_not=None) -> bool:
 def _waiting_in_queue(kinds, target=None, target_not=None) -> bool:
     """该类任务是否已排队/运行中(内存登记簿) — 准点触发后尚未起跑时任务表
     还没有记录, 不算错过(否则每5分钟误报一次"补跑")。"""
-    for e in _queue_log:
+    for e in list(_queue_log):                  # 先拷一份再扫: 请求线程这会儿可能正往登记簿里追加
         if (e.get("state") in ("queued", "running") and e.get("kind") in kinds
                 and (target is None or e.get("target") == target)
                 and (target_not is None or e.get("target") != target_not)):
