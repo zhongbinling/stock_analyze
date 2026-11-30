@@ -423,7 +423,7 @@ async function toggleJobLog(jid, btn) {          // D2-1: 历史任务日志下�
   } catch (e) { alert('加载失败: ' + e.message); }
 }
 
-$('btnRefresh').onclick = () => { loadDatasets(); poll(true); loadBackups(); loadBackfillLogs(); };
+$('btnRefresh').onclick = () => { loadDatasets(); poll(true); loadBackups(); loadBackfillLogs(); loadNewsStat(); };
 
 /* ── D1-11 E2: 一键体检(窗口扫描 → 行级定向修复/一键修复链) ── */
 async function runRepair(win) {
@@ -791,16 +791,21 @@ loadSkPool();
 // D1-28 N1: 宏观新闻抓取卡
 // 卡片上的数字在「任务真的结束」之后才刷新。原先固定在点击后第 20 秒刷新一次: 任务要 20 ~ 30 秒(三路快讯是最后才写库的),
 // 刷新的时候数据还没进库, 看起来就像没拉到(2026-11-28 实测), 而且之后再也不刷新; 任务日志里也只有一句没有数字的「完成」。
-let newsDoneId = 0;                            // 最近一个已结束的增量任务: 点了之后等的就是比它更新的那一个
+let newsSeenId = 0;                            // 页面见过的最大的增量任务编号(不论状态): 入队之后读不到状态时拿它当基线
 function newsRender(d) {
   const srcs = d.sources || [];                     // 列表: 顺序就是卡片上的顺序(官方宏观在前)
   const r = d.last_run;
-  if (r && r.status !== 'running' && r.id > newsDoneId) newsDoneId = r.id;
+  if (r && r.id > newsSeenId) newsSeenId = r.id;
   $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
   $('newsDetail').innerHTML = srcs.length
     ? srcs.map(v => `${esc(v.name || v.code)}: <b>${v.rows}</b>条/${v.days}日(${v.first || '--'}~${v.last || '--'})`).join(' · ')
     : '--';
-  let last = d.last_fetch ? `最近抓取: ${d.last_fetch.slice(5, 16)}` : '还没抓取过';
+  // 「最近拉取」是上一次拉取走完的时刻(拉了但没有新行也会走), 「最近入库」是上一次有新行入库的时刻: 两个都给出来,
+  // 才分得清「没拉」「拉了但没有新行」「页面没刷新」— 只显示后者的话, 全是 +0 行的一次成功拉取看起来就像没拉
+  const cut = s => s.slice(5, 16);
+  let last = d.last_pull ? `最近拉取: ${cut(d.last_pull)}` : '';
+  if (d.last_fetch) last += (last ? ' · ' : '') + `最近入库: ${cut(d.last_fetch)}`;
+  if (!last) last = '还没抓取过';
   if (r) {
     const st = r.status === 'running' ? '运行中' : r.status === 'done' ? '成功' : '失败';
     last += `\n上次增量 ${r.at.slice(5)} · ${st}${r.duration != null ? `(${Math.round(r.duration)} 秒)` : ''}`;
@@ -813,23 +818,33 @@ async function loadNewsStat() {
   catch (e) { $('newsStat').textContent = e.message; }
 }
 const newsSleep = ms => new Promise(r => setTimeout(r, ms));
-async function newsWait(before, posted, err) {
-  $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
-  $('btnNewsInc').disabled = true;                  // 等的时候按钮按不了: 同一时刻只会有一轮等待
+// 等这次点击对应的那一个任务结束。基线不能靠页面以前记的编号(页面在任务运行中打开、或者加载时接口出过错, 记下的就是 0,
+// 第一下查询会把以前的任务当成这次的结果): 入队之后向服务端读它此刻最新的一个增量任务, 以它为基线。
+async function newsWait(posted, err, since) {
   try {
-    for (let i = 0; i < 450; i++) {                 // 每 2 秒看一次, 最多等 15 分钟
+    // 入队失败的话原因已经显示在按钮旁了(click 的 catch 里写的), 这时不改它; 入队成功才说「已入队」
+    if (posted) $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+    let cur = null;                                  // 服务端此刻最新的一个增量任务(新任务已经起跑的话就是它)
+    for (let i = 0; i < 3 && !cur; i++) {
+      if (i) await newsSleep(1000);
+      try { cur = (await api('/admin/api/macro/news/stats')).last_run || null; }
+      catch (e) { /* 这一轮没读到, 再读一次 */ }
+    }
+    if (!posted && !(cur && cur.status === 'running')) return;  // 没入上队, 也没有正在跑的同类任务: 原因留在按钮旁
+    if (!posted) $('newsMsg').textContent = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
+    // 要等的是哪一个: 正在跑的这个(入队成功时它就是这次的任务; 被拒入队时是别人的那一次) / 比现有的都新的那一个
+    const base = Math.max(cur ? cur.id : 0, newsSeenId);
+    const target = cur && cur.status === 'running' ? cur.id : base + 1;
+    for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
       await newsSleep(2000);
       let d;
       try { d = await api('/admin/api/macro/news/stats'); }
-      catch (e) { continue; }                                     // 这一轮没取到, 下一轮再看
+      catch (e) { continue; }                        // 这一轮没取到, 下一轮再看
       const r = d.last_run;
-      if (r && r.status !== 'running' && r.id > before) {         // 这次点击之后跑完的那个任务
+      // 基线一个都没有(base = 0: 页面加载失败过, 入队之后状态也没读到)时, 只认点击之后才开始的任务
+      if (r && r.status !== 'running' && r.id >= target && (base > 0 || r.at >= since)) {
         newsRender(d);
         $('newsMsg').textContent = r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
-        return;
-      }
-      if (!posted && i >= 2 && !(r && r.status === 'running')) {  // 没入上队, 也没有正在跑的同类任务: 不再等
-        $('newsMsg').textContent = err;
         return;
       }
     }
@@ -839,17 +854,18 @@ async function newsWait(before, posted, err) {
   }
 }
 $('btnNewsInc').onclick = async () => {
-  $('newsMsg').textContent = '⏳ 已入队…';
+  $('btnNewsInc').disabled = true;                  // 先禁用再入队: 连点两下也只入队一次、只有一轮等待
+  const t = new Date(), p2 = x => String(x).padStart(2, '0');
+  const since = `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`;   // 点击的时刻(与接口的 at 同一种写法)
   let posted = false, err = '';
   try {
     // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
-    const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
+    await api('/admin/api/macro/news/fetch', {method: 'POST',
       body: JSON.stringify({mode: 'incremental'})});
     posted = true;
-    $('newsMsg').textContent = r.msg;
     poll(true);                          // 任务中心即时可见
-  } catch (e) { err = e.message; $('newsMsg').textContent = err; }
-  newsWait(newsDoneId, posted, err);     // 同一个任务正在跑而被拒入队时, 也等它结束
+  } catch (e) { err = e.message; $('newsMsg').textContent = err; }   // 没入上队: 原因立刻显示, 不先说「已入队」
+  newsWait(posted, err, since);          // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
 };
 $('btnNewsBackfill').onclick = async () => {
   if (!confirm('全史回补(2018起, 海量日较慢, 异步入队)?')) return;

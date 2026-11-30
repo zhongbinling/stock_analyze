@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -272,18 +273,18 @@ def _isolate_views_store(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "VIEWS_STORE", tmp_path / "views_store")
 
 
-@pytest.fixture(autouse=True)
-def _no_network(request, monkeypatch):
-    """每个测试默认不许联网 — 在 socket 建连接这一层拦住: 外部连接立刻报错, 不是慢慢等超时, 更不是悄悄打进真实接口。
-    2026-12-01 实测: 抓取模块里接口替身的位置换了一下, 三个旧用例没人拦, 真的连到了东财快讯的接口(结果写进了临时库,
-    8 个文件跑了 196 秒)。本机回环(127.0.0.1 / ::1)放行: 起本地服务当替身的用例要用。
-    确实需要联网的用例声明 allow_network 夹具。
-    被测代码要是把这个错误吞了(取数函数常常「失败只记一笔」), 用例自己不一定报错 — 所以这里记下每一次违规,
-    用例收尾时再判一次。拦不到的: curl 子进程、curl_cffi 这类不走 Python socket 的请求(要靠替身)。
-    → (夹具的返回值)这次用例里的违规地址列表"""
-    violations = []
+def _check_no_violations(violations):
+    """护栏的收尾判定: 这一轮里有连外部地址的记录就判失败 — 被测代码把错误吞了的时候, 只有这里报得出来"""
+    assert not violations, (f"这个用例连了外部接口({violations[0]}): 外部接口一律用替身 — "
+                            "被测代码多半把这个错误吞了, 所以用例自己没报错")
+
+
+@contextmanager
+def _network_guard(request, monkeypatch, violations):
+    """装上护栏 → 用例跑 → 收尾时判有没有违规(说明见 _no_network)。单独做成上下文管理器是为了能在进程内自检:
+    不必另起一个 pytest(它会继承调用方的插件和参数), 也不必往 tests/ 里写临时文件"""
     if "allow_network" in request.fixturenames:
-        yield violations
+        yield
         return
     import socket
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
@@ -306,9 +307,27 @@ def _no_network(request, monkeypatch):
 
     monkeypatch.setattr(socket.socket, "connect", guard)
     monkeypatch.setattr(socket.socket, "connect_ex", guard_ex)
-    yield violations
-    assert not violations, (f"这个用例连了外部接口({violations[0]}): 外部接口一律用替身 — "
-                            "被测代码多半把这个错误吞了, 所以用例自己没报错")
+    try:
+        yield
+    finally:
+        _check_no_violations(violations)
+
+
+@pytest.fixture(autouse=True)
+def _no_network(request, monkeypatch):
+    """每个测试默认不许联网 — 在 socket 建连接这一层拦住: 外部连接立刻报错, 不是慢慢等超时, 更不是悄悄打进真实接口。
+    2026-12-01 实测: 抓取模块里接口替身的位置换了一下, 三个旧用例没人拦, 真的连到了东财快讯的接口(结果写进了临时库,
+    8 个文件跑了 196 秒)。本机回环(127.0.0.1 / ::1)放行: 起本地服务当替身的用例要用。
+    确实需要联网的用例声明 allow_network 夹具。
+    被测代码要是把这个错误吞了(取数函数常常「失败只记一笔」), 用例自己不一定报错 — 所以这里记下每一次违规,
+    用例收尾时再判一次。
+    拦不到的(要靠替身): curl 子进程、curl_cffi 这类不走 Python socket 的请求; Windows 上 asyncio 的连接
+    (ProactorEventLoop 不经过 socket.socket.connect, 2026-12-01 实测护栏一次都没被调到); 开了回环代理
+    (HTTP(S)_PROXY=127.0.0.1:… 这类)时 requests 先连代理, 代理是回环、放行, 护栏等于没有。
+    → (夹具的返回值)这次用例里的违规地址列表"""
+    violations = []
+    with _network_guard(request, monkeypatch, violations):
+        yield violations
 
 
 @pytest.fixture()

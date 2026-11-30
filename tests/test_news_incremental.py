@@ -154,7 +154,8 @@ def test_latest_page_reaches_the_stored_rows_one_request(db, monkeypatch, chase)
         ("2026-11-29 15:10:00", "快讯A", "摘要A"), ("2026-11-29 14:20:00", "快讯B", ""), ("x", "没有时间", ""),
         ("2026-11-29 14:10:00", "", "没有标题")], "游标1")})     # 第 3 行有标题但时间认不出、第 4 行有时间但没标题: 都不入库
     r = FN.pull_flash(FN.SRC_EM, db)
-    assert (r["added"], r["fetched"], r["pages"], r["joined"], r["error"]) == (2, 2, 1, True, None)
+    assert set(r) == {"added", "fetched", "raw", "pages", "oldest", "before", "latest", "error", "joined"}, set(r)   # 只带说明过的那几项
+    assert (r["added"], r["fetched"], r["raw"], r["pages"], r["joined"], r["error"]) == (2, 2, 4, 1, True, None)
     assert r["before"] == "2026-11-29 15:00:00"      # 这次之前库里最新的一条
     assert r["oldest"] == "2026-11-29 14:20:00" and r["latest"] == "2026-11-29 15:10:00"
     assert len(get.calls) == 1 and get.calls[0][1]["sortEnd"] == "" and get.calls[0][1]["pageSize"] == "200"
@@ -315,6 +316,7 @@ def test_page_sizes_when_paging(db, monkeypatch, chase):
     """往前翻的时候页长按实测的上限要(东财固定 200, 新浪 / 同花顺 100): 新浪每小时 50 ~ 140 条, 页长 20 的时候
     翻 15 页才 300 条, 12-01 实跑接不上; 页数上限也按页长配(东财 2000 条 / 新浪 3000 条 / 同花顺 2000 条)"""
     assert {s: FN.FEEDS[s]["max_pages"] for s in FN.FLASH} == {FN.SRC_EM: 10, FN.SRC_SINA: 30, FN.SRC_THS: 20}
+    assert all(set(FN.FEEDS[s]) == {"max_pages"} for s in FN.FLASH), "FEEDS 只放页数上限: 地址在各自的取页函数里, 别放一份没人读的"
     get = _fake_get(monkeypatch, _EM_URL={"": _em([("2026-11-30 09:00:00", "a", "")], "")},
                     _SINA_URL={1: _sina([("2026-11-30 09:00:00", "b")])}, _THS_URL={1: _ths([("2026-11-30 09:00:00", "c", "", "")])})
     for src in FN.FLASH:
@@ -364,6 +366,111 @@ def test_catch_up_command(db, monkeypatch, capsys):
 
 # ════════════ ④ refresh(): 每个来源一项的结果 ════════════
 
+def test_new_items_arriving_while_paging_by_page_number_do_not_skip_anything(db, monkeypatch, chase):
+    """评审提出: 新浪 / 同花顺按页号往前翻, 翻页期间新条目不断插到最前面, 页与页的交界处会不会漏条?
+    不会 — 新条目把旧条目往后挤(不是往前): 后一页因此和前一页重叠几条(入库时去重), 原先排在前一页末尾的条目顺延到后一页。
+    这里用一个「每翻一页之前最前面又来 2 条」的替身接口把这件事固定下来: 翻完之后原来的条目一条不少"""
+    base = dt.datetime(2026, 11, 30, 23, 59, 0)
+    feed = [((base - dt.timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S"), f"旧{i:03d}") for i in range(260)]   # 0 = 最新
+    came = {"n": 0}
+
+    def serve(get, params):
+        page, size = int(params["page"]), int(params["page_size"])
+        if page > 1:
+            for _ in range(2):
+                came["n"] += 1
+                feed.insert(0, ((base + dt.timedelta(seconds=came["n"])).strftime("%Y-%m-%d %H:%M:%S"), f"新{came['n']:03d}"))
+        return _sina(feed[(page - 1) * size: page * size])
+    get = _fake_get(monkeypatch, _SINA_URL=serve)
+    r = FN.pull_flash(FN.SRC_SINA, db, since="2026-11-30 00:00:00")
+    titles = {t for _p, t, _u, _c in _rows(db, FN.SRC_SINA)}
+    assert r["pages"] == 4 and came["n"] == 6 and r["error"] is None, (r, came)     # 3 页取完 260 条, 第 4 页是空的
+    assert {f"旧{i:03d}" for i in range(260)} <= titles, sorted({f"旧{i:03d}" for i in range(260)} - titles)[:5]
+    assert len(titles) == 260 and not any(t.startswith("新") for t in titles)         # 翻页期间来的新条目都在第 1 页之前, 不在取过的范围里
+
+
+def test_cli_paths_print_flash_failures(db, monkeypatch, chase, capsys):
+    """run() 的轮尾与 run_rounds() 的收尾调的是 refresh_em 这些旧的调用面: 取不到要打印一行原因。
+    原先经 akshare 的时候有「[news] em增量失败: …」, 改成直接请求接口后只剩一个没人看的 -1(评审发现)"""
+    down = {"": RuntimeError("连接超时")}
+    _fake_get(monkeypatch, _EM_URL=down, _SINA_URL={1: RuntimeError("连接超时")}, _THS_URL={1: RuntimeError("连接超时")})
+    monkeypatch.setattr(FN.T, "has_token", lambda: True)
+    monkeypatch.setattr(FN, "fetch_day", lambda d, path=None, with_content=False: 0)
+    monkeypatch.setattr(FN, "_summary", lambda path=None: None)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    FN.run("20260105", "20260105", db)                                # tail=True: 轮尾会调 refresh_em
+    out = capsys.readouterr().out
+    assert "[news] 东财快讯增量失败: RuntimeError: 连接超时" in out, out
+    for fn, name in ((FN.refresh_sina, "新浪快讯"), (FN.refresh_ths, "同花顺快讯")):
+        assert fn(db) == -1
+        assert f"[news] {name}增量失败: RuntimeError: 连接超时" in capsys.readouterr().out
+    # 翻页中途出错的也一样说(已经取到的不算失败)
+    _seed(db, FN.SRC_EM, ["2026-11-27 16:39:52"])
+    _fake_get(monkeypatch, _EM_URL={"": _em([("2026-11-28 22:01:00", "a", ""), ("2026-11-28 07:57:21", "b", "")], "游标1"),
+                                    "游标1": ValueError("Expecting value")})
+    assert FN.refresh_em(db) == 2
+    out = capsys.readouterr().out
+    assert "[news] 东财快讯: 第 2 页没取到: ValueError: Expecting value" in out, out
+
+
+def test_summary_lines_when_a_feed_gives_nothing_usable(db, monkeypatch, chase):
+    """接口回了一页但一条可用的都没有(空页 / 时间格式变了): 结果里不能写「只补到 None」(评审发现);
+    接口明明给了条目却一条都用不了, 是这一路取失败了 — 不能再记成功(独立评审: 新浪哪天把时间改成 ISO 格式,
+    每次都是「+0 行」而任务中心一直是 ✓)"""
+    _seed(db, FN.SRC_SINA, ["2026-11-29 22:00:00"])
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([]), 2: _sina([])})
+    res = FN.pull_flash(FN.SRC_SINA, db, since="2026-11-29 21:00:00")
+    assert (res["raw"], res["oldest"], res["joined"], res["error"], res["added"]) == (0, None, False, None, 0)
+    assert FN._flash_line(FN.SRC_SINA, res) == ("新浪快讯: +0 行 · ⚠ 接口回的是空页 · 至 2026-11-29 22:00:00", False)
+    lines, failed = FN.summary_lines({"latest": {}, "major_news": {}, FN.SRC_SINA: res})
+    assert lines == ["官方宏观: 近 3 日 +0 行 · 至 --", "东财快讯: +0 行 · 至 --",
+                     "新浪快讯: +0 行 · ⚠ 接口回的是空页 · 至 2026-11-29 22:00:00",
+                     "同花顺快讯: +0 行 · 至 --", "增量拉取完成: 共新增 0 行"] and failed == []
+    # 接口给了 2 条, 时间的格式都认不出(默认不往前翻时也一样)
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026/11/30 09:00", "时间格式变了"), ("", "没有时间")]), 2: _sina([])})
+    for since in (None, "2026-11-29 21:00:00"):
+        res = FN.pull_flash(FN.SRC_SINA, db, since=since)
+        assert (res["raw"], res["added"], res["oldest"], res["error"]) == (2, 0, None, None)
+        assert FN._flash_line(FN.SRC_SINA, res) == ("✗ 新浪快讯: 接口返回的 2 条一条都用不了(没有标题, 或时间的格式认不出)", True)
+        lines, failed = FN.summary_lines({"latest": {}, "major_news": {}, FN.SRC_SINA: res})
+        assert failed == ["新浪快讯"] and lines[-1] == "增量拉取完成, 但有来源没取到: 新浪快讯(见上)"
+    # 只丢了一部分: 照常入库, 但要说丢了几条(最早的一条早于库里原有的最新一条: 这一页就接上了)
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026-11-30 09:00:00", "可用A"), ("x", "时间认不出"),
+                                                  ("2026-11-30 08:00:00", "可用B"), ("2026-11-29 21:00:00", "可用C")])})
+    res = FN.pull_flash(FN.SRC_SINA, db)
+    assert (res["raw"], res["fetched"], res["added"], res["joined"]) == (4, 3, 3, True)
+    assert FN._flash_line(FN.SRC_SINA, res) == (
+        "新浪快讯: +3 行 · ⚠ 1 条没有标题或时间认不出, 没有入库 · 至 2026-11-30 09:00:00", False)
+
+
+def test_times_given_to_the_minute_are_normalised(db, monkeypatch, chase):
+    """接口或 --catch-up 给的时刻只到分钟: 补上秒再比较(按字符串比的话 '…08:00:00' <= '…08:00' 为假, 会多翻一页;
+    独立评审发现)"""
+    _seed(db, FN.SRC_EM, ["2026-11-27 16:39:52"])
+    get = _fake_get(monkeypatch, _EM_URL={
+        "": _em([("2026-11-28 22:01", "到分钟为止的时间", ""), ("2026-11-27 17:00:00", "b", "")], "游标1"),
+        "游标1": _em([("2026-11-27 12:00", "正好等于 since", "")], "游标2"),     # 这一条正好等于 since: 到它为止就接上了
+    })
+    r = FN.pull_flash(FN.SRC_EM, db, since="2026-11-27 12:00")
+    assert r["before"] == "2026-11-27 12:00:00" and [p["sortEnd"] for _u, p in get.calls] == ["", "游标1"]
+    assert r["joined"] is True and r["oldest"] == "2026-11-27 12:00:00"
+    assert [x[0] for x in _rows(db, FN.SRC_EM) if x[1] == "到分钟为止的时间"] == ["2026-11-28 22:01:00"]   # 入库也是 19 位
+
+
+def test_refresh_stamps_when_the_last_pull_happened(db, monkeypatch):
+    """「最近拉取」的时间: refresh() 走完就在库里记一笔(news_meta.last_pull) — 不能拿 MAX(fetched_at) 当它:
+    那是「最近一次有新行入库的时间」, 一次全是 +0 行的成功拉取不会让它变(独立评审发现, 正是用户反馈的观感)"""
+    monkeypatch.setattr(FN, "_now", lambda: "2026-12-01 10:30:00")
+    assert FN.last_pull(db) is None                           # 还没拉过
+    _fake_refresh(monkeypatch, {s: _res(added=0, fetched=0, pages=1) for s in FN.FLASH}, {0: 0, 1: 0, 2: 0})
+    FN.refresh(db, backfill=False)                            # 一行都没新增
+    assert FN.last_pull(db) == "2026-12-01 10:30:00"
+    monkeypatch.setattr(FN, "_now", lambda: "2026-12-01 14:00:00")
+    FN.refresh(db, backfill=False)
+    assert FN.last_pull(db) == "2026-12-01 14:00:00"           # 每次拉取都覆盖
+    assert _rows(db, FN.SRC_EM) == [] and FN.last_pull(db.parent / "other.db") is None   # 别的库不受影响
+
+
 def _fake_refresh(monkeypatch, pulls, day_results):
     """refresh() 会调到的东西全换成替身; day_results: {距今天数: fetch_day 的返回值}, 其余日期回 0"""
     today = dt.date.today()
@@ -387,6 +494,8 @@ def test_refresh_returns_a_result_per_source(db, monkeypatch, capsys):
     assert (mn["added"], mn["recent"]) == (5, [(_days_ago(0), -2), (_days_ago(1), 2), (_days_ago(2), -1)])
     assert (mn["backfill"], mn["backfilled"], mn["backfill_added"], mn["limited"]) == (True, 10, 3, False)
     assert res[FN.SRC_EM]["added"] == 3 and res[FN.SRC_SINA]["added"] == 17
+    # 各来源的「最新一条」: 三路快讯取自各自的拉取结果, 官方宏观单独查一次库(这里库里没有它的行)
+    assert res["latest"] == {FN.SRC_MN: None, FN.SRC_EM: "2026-11-29 23:26:38", FN.SRC_SINA: "2026-11-29 23:39:14", FN.SRC_THS: None}
     out = capsys.readouterr().out
     assert "本次增量: major_news +5行 · em +3 · sina +17 · ths +0" in out
 
@@ -520,7 +629,7 @@ def test_news_stats_include_the_last_pull(server_app, db):
     from server.models import Job
     c = server_app["client"]
     r = c.get("/admin/api/macro/news/stats").get_json()
-    assert r == {"sources": [], "total": 0, "last_fetch": None, "last_run": None}
+    assert r == {"sources": [], "total": 0, "last_fetch": None, "last_pull": None, "last_run": None}
     with server_app["app"].app_context():
         _db.session.add(Job(kind="news_inc", target="宏观新闻·增量", trigger="manual", status="done", rc=0, duration_s=28.3,
                             started_at=dt.datetime(2026, 11, 30, 2, 26, 28),
@@ -537,22 +646,40 @@ def test_news_stats_include_the_last_pull(server_app, db):
     assert isinstance(r["last_run"]["id"], int)
 
 
-def test_news_stats_show_last_fetch_time_and_names(server_app, db):
-    """卡片要靠「最近抓取时间」分辨「显示没刷新」和「数据没更新」; 来源是带中文名的列表, 顺序就是卡片上的顺序
+def test_news_stats_show_last_fetch_time_and_names(server_app, db, monkeypatch):
+    """卡片要靠「最近拉取 / 最近入库」分辨「显示没刷新」和「数据没更新」; 来源是带中文名的列表, 顺序就是卡片上的顺序
     (给成对象的话 jsonify 会按代码排序, 官方宏观就排不到最前面 — 真实浏览器里看到的)"""
     _seed(db, FN.SRC_EM, ["2026-11-29 14:30:00", "2026-11-29 15:00:00"])
     _seed(db, FN.SRC_MN, ["2026-11-29 00:00:00"], title="官方")
     con = sqlite3.connect(str(db))
-    con.execute("UPDATE news_raw SET fetched_at='2026-11-29 23:39:23'")
+    con.executemany("UPDATE news_raw SET fetched_at=? WHERE pub_time=?", [
+        ("2026-11-29 23:39:23", "2026-11-29 14:30:00"), ("2026-11-30 02:26:45", "2026-11-29 15:00:00"),
+        ("2026-11-30 02:26:29", "2026-11-29 00:00:00")])          # 各行入库的时间各不相同
     con.commit()
     con.close()
+    _fake_refresh(monkeypatch, {s: _res(added=0, fetched=0, pages=1) for s in FN.FLASH}, {0: 0, 1: 0, 2: 0})
+    monkeypatch.setattr(FN, "_now", lambda: "2026-12-01 10:30:00")
+    FN.refresh(db, backfill=False)                                 # 之后又拉过一次, 一行都没新增
     r = server_app["client"].get("/admin/api/macro/news/stats").get_json()
-    assert r["total"] == 3 and r["last_fetch"] == "2026-11-29 23:39:23" and r["last_run"] is None
+    assert r["total"] == 3 and r["last_run"] is None
+    assert r["last_pull"] == "2026-12-01 10:30:00"                 # 最近一次拉取: 与有没有新行无关
+    assert r["last_fetch"] == "2026-11-30 02:26:45"                # 最近一次有新行入库
     assert r["sources"] == [
         {"code": "major_news", "rows": 1, "days": 1, "first": "2026-11-29", "last": "2026-11-29", "name": "官方宏观"},
         {"code": "em_flash", "rows": 2, "days": 1, "first": "2026-11-29", "last": "2026-11-29", "name": "东财快讯"}]
     raw = server_app["client"].get("/admin/api/macro/news/stats").get_data(as_text=True)
     assert raw.index("官方宏观") < raw.index("东财快讯")     # 序列化之后的顺序也要对(jsonify 默认给对象的键排序)
+
+
+def test_news_stats_before_any_pull_record(server_app, db):
+    """库里还没有 news_meta 表 / 没记过(升级之后第一次拉取之前): last_pull 是空, 别的照常"""
+    _seed(db, FN.SRC_EM, ["2026-11-29 15:00:00"])
+    con = sqlite3.connect(str(db))
+    con.execute("DROP TABLE news_meta")                            # 老库: 没有这张表
+    con.commit()
+    con.close()
+    r = server_app["client"].get("/admin/api/macro/news/stats").get_json()
+    assert r["last_pull"] is None and r["total"] == 1 and [s["code"] for s in r["sources"]] == ["em_flash"]
 
 
 # ════════════ ⑦ 数据管理页的新闻卡 ════════════
@@ -564,8 +691,9 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     if not node:
         pytest.skip("node 不可用")
     r = subprocess.run([node, str(REPO / "tests" / "data_news_card.js")], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=120, cwd=str(REPO))
+                       encoding="utf-8", errors="replace", timeout=180, cwd=str(REPO))
     out = (r.stdout or "") + (r.stderr or "")
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
-    assert n >= 8 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    # 条数写死(不是只卡下限): 删掉用例时这里先发现
+    assert n == 23 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]

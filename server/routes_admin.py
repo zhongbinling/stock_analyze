@@ -1001,20 +1001,23 @@ def api_macro_float():
 @bp_admin.get("/api/macro/news/stats")
 @require_level(7)
 def api_macro_news_stats():
-    """D1-28 N1: 新闻抓取同步区间图(每源 行数 / 覆盖日数 / 起止 / 中文名) + 最近一次抓取的时间 + 最近一次增量任务的结果。
-    后两项是给数据管理页的新闻卡分辨「页面没刷新」和「数据没更新」用的(2026-11-30: 拉取其实成功了,
-    页面却在任务结束前刷新了一次就不再刷新, 看起来像没拉到)。只读库。"""
+    """D1-28 N1: 新闻抓取同步区间图(每源 行数 / 覆盖日数 / 起止 / 中文名) + 最近一次拉取的时间(last_pull) +
+    最近一次有新行入库的时间(last_fetch) + 最近一次增量任务的结果。给数据管理页的新闻卡分辨「页面没刷新」
+    「拉了但没有新行」「数据没更新」用(2026-11-30: 拉取其实成功了, 页面却在任务结束前刷新了一次就不再刷新,
+    看起来像没拉到)。只读库。"""
     import fetch_news as FN
     import sqlite3 as sq
-    out = {"sources": [], "total": 0, "last_fetch": None, "last_run": None}
+    out = {"sources": [], "total": 0, "last_fetch": None, "last_pull": None, "last_run": None}
     p = FN.MACRO_DB
     if p.exists():
         con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
         try:
             out["total"] = con.execute("SELECT COUNT(*) FROM news_raw").fetchone()[0]
+            # 最近一次有新行入库的时刻(不是「最近拉取」: 全是 +0 行的一次拉取不会让它变)
             out["last_fetch"] = con.execute("SELECT MAX(fetched_at) FROM news_raw").fetchone()[0]
             # 列表(不是对象): 顺序就是卡片上的顺序。jsonify 会给对象的键排序, 官方宏观就排不到最前面了
             out["sources"] = [dict(v, code=k) for k, v in FN.sync_map(con=con).items()]
+            out["last_pull"] = FN.last_pull(con=con)      # 最近一次拉取走完的时刻(news_meta; 老库还没有这张表时为空)
         except sq.Error:
             pass                                   # 库在、表还没建: 同「暂无数据」
         finally:

@@ -223,7 +223,8 @@ def test_data_html_unified_assets_and_checkup():
     # D1-11r: 双击竞态防护(入队成功立即置busy) + 按钮原标签恢复 + 刷新补全记录
     assert html.count("bfRunning = true;") >= 2      # bfRun + 修复全部缺口
     assert "const orig = btn.textContent" in html
-    assert "loadBackfillLogs(); };" in html
+    # 刷新按钮: 补全记录、(2026-12-01 起)新闻抓取卡都要跟着刷新
+    assert "loadBackfillLogs(); loadNewsStat(); };" in html
 
 
 def test_data_html_script_syntax():

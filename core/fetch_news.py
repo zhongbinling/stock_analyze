@@ -64,6 +64,8 @@ def ensure_db(path=None):
     con.execute("CREATE INDEX IF NOT EXISTS idx_news_src ON news_raw(src)")
     # P4r: 跨源去重按title查 — 无索引时O(n×m)扫全表, 有索引O(m×log n)
     con.execute("CREATE INDEX IF NOT EXISTS idx_news_title ON news_raw(title)")
+    # 抓取链自己的记事(key → value): 目前只有 last_pull = 最近一次拉取走完的时刻
+    con.execute("CREATE TABLE IF NOT EXISTS news_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     con.commit()
     con.close()
 
@@ -73,6 +75,32 @@ def _conn(path=None):
     # timeout=30s: 与夜间链(repair/auto_analyze)并发写macro.db时等待
     # 而非立即database is locked崩掉(2026-11-09实测: 21:54驱动撞22:03 repair)
     return sqlite3.connect(str(path or MACRO_DB), timeout=30)
+
+
+def _now() -> str:
+    """当前本地时间 'YYYY-MM-DD HH:MM:SS'"""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _stamp_pull(con):
+    """记下「最近一次拉取」的时刻: refresh() / catch_up() 走完时在自己的连接上调一次。
+    不能拿 MAX(news_raw.fetched_at) 当它 — 那是最近一次有新行入库的时刻, 一次全是 +0 行的成功拉取不会让它变"""
+    con.execute("INSERT INTO news_meta(key, value) VALUES('last_pull', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_now(),))
+    con.commit()
+
+
+def last_pull(path=None, con=None):
+    """最近一次拉取走完的时刻(news_meta.last_pull); 没记过返回 None。
+    给了 con 就用它、不关它(页面接口传只读连接; 老库还没有这张表时抛 sqlite3.Error, 由调用方兜)"""
+    own = con is None
+    con = _conn(path) if own else con
+    try:
+        row = con.execute("SELECT value FROM news_meta WHERE key='last_pull'").fetchone()
+    finally:
+        if own:
+            con.close()
+    return row[0] if row else None
 
 
 def fetch_day(day_ymd: str, path=None, with_content: bool = False) -> int:
@@ -193,11 +221,11 @@ _EM_URL = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList"
 _SINA_URL = "https://zhibo.sina.com.cn/api/zhibo/feed"
 _THS_URL = "https://news.10jqka.com.cn/tapp/news/push/stock"
 FEEDS = {
-    # max_pages: 往前翻页时一次最多请求几页。东财 200 条 × 10 页约 5 ~ 9 天; 新浪 100 条 × 30 页约 2 天;
-    # 同花顺 100 条 × 20 页约 8 天。到上限还接不上就在结果里写明「可能还有缺口」。
-    SRC_EM: {"url": _EM_URL, "max_pages": 10},
-    SRC_SINA: {"url": _SINA_URL, "max_pages": 30},
-    SRC_THS: {"url": _THS_URL, "max_pages": 20},
+    # 每路只有「往前翻页时一次最多请求几页」这一项配置(地址与参数在各自的取页函数里)。东财 200 条 × 10 页约 5 ~ 9 天;
+    # 新浪 100 条 × 30 页约 2 天; 同花顺 100 条 × 20 页约 8 天。到上限还接不上就在结果里写明「可能还有缺口」。
+    SRC_EM: {"max_pages": 10},
+    SRC_SINA: {"max_pages": 30},
+    SRC_THS: {"max_pages": 20},
 }
 # 增量要不要往前翻页, 把两次拉取之间超过一页的快讯补齐。
 # 默认不补: 和以前一样每次只取最新一页(东财 200 条, 新浪 / 同花顺各 20 条)。原因在下游 — AI 分析对每一行入库的
@@ -206,6 +234,15 @@ FEEDS = {
 # AI 的处理量提上去之后改成 True; 或者用维护命令按需补一段: python fetch_news.py --catch-up "2026-11-27 08:00:00"
 CATCH_UP = False
 _PUB_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?")
+
+
+def _norm_time(s) -> str | None:
+    """时间串 → 'YYYY-MM-DD HH:MM:SS'; 认不出返回 None。只给到分钟的(接口或 --catch-up 的参数)补上秒:
+    库里的时间和比较都按 19 位算 — 按字符串比的话 '…08:00:00' <= '…08:00' 为假"""
+    s = str(s or "").strip()
+    if not _PUB_RE.fullmatch(s):
+        return None
+    return s if len(s) == 19 else s + ":00"
 
 
 def _get_json(url, params):
@@ -218,15 +255,14 @@ def _get_json(url, params):
 
 def _row(pub, title, url=None, content=None) -> dict:
     """接口的一行 → 统一的一行; 时间认不出的(pub=None)由入库那一步丢掉"""
-    pub = str(pub or "").strip()[:19]
     url = str(url or "").strip()[:500]
-    return {"pub": pub if _PUB_RE.fullmatch(pub) else None,
+    return {"pub": _norm_time(pub),
             "title": str(title or "").strip(),
             "url": url or None,
             "content": str(content or "").strip()[:2000]}
 
 
-def _em_page(cursor, size=None):
+def _em_page(cursor):
     """东财快讯的一页(固定 200 条)。cursor: 上一页响应里回的游标(第一页传空)→ (这一页的行, 下一页的游标)"""
     data = _get_json(_EM_URL, {"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": cursor,
                                "pageSize": "200", "req_trace": str(int(time.time() * 1000))}).get("data") or {}
@@ -237,7 +273,9 @@ def _em_page(cursor, size=None):
 
 
 def _sina_page(page, size=20):
-    """新浪全球快讯的一页(size 条, 默认 20 = akshare 的页长; 要往前翻时用 100): 拿内容当标题, 全文留在 content"""
+    """新浪全球快讯的一页(size 条, 默认 20 = akshare 的页长; 要往前翻时用 100): 拿内容当标题, 全文留在 content。
+    按页号往前翻的期间最前面还在来新条目: 新条目把旧条目往后挤, 后一页和前一页重叠几条(入库时去重), 不会漏条
+    (out/_probe/news_inc/review/probe_drift.py 对照过; 会漏的只有「最前面的条目被撤掉」这种接口行为, 没见过)"""
     data = _get_json(_SINA_URL, {"page": str(page), "page_size": str(size), "zhibo_id": "152", "tag_id": "0",
                                  "dire": "f", "dpc": "1", "pagesize": str(size), "type": "1"})
     rows = [_row(x.get("create_time"), x.get("rich_text"), None, x.get("rich_text"))
@@ -259,21 +297,20 @@ def _ths_page(page, size=20):
     return rows, page + 1
 
 
-_PAGERS = {SRC_EM: _em_page, SRC_SINA: _sina_page, SRC_THS: _ths_page}
+_PAGERS = {SRC_EM: lambda cursor, size: _em_page(cursor), SRC_SINA: _sina_page, SRC_THS: _ths_page}   # (页键, 页长) → (行, 下一页的键)
 
 
 def _store_rows(con, src, rows, now) -> dict:
-    """一页(或几页)的行入库 → {新增行数, 有效行数, 最早 / 最晚的发布时间}; 脏行(没标题 / 时间认不出)丢掉"""
+    """一页(或几页)的行入库 → {新增行数, 有效行数, 最早的发布时间}; 脏行(没标题 / 时间认不出)丢掉"""
     added = fetched = 0
-    lo = hi = None
+    lo = None
     for r in rows:
         if not r["title"] or not r["pub"]:
             continue
         fetched += 1
         added += _dedup_insert(con, src, r["pub"], r["title"], r["url"], r["content"], now)
         lo = r["pub"] if lo is None or r["pub"] < lo else lo
-        hi = r["pub"] if hi is None or r["pub"] > hi else hi
-    return {"added": added, "fetched": fetched, "oldest": lo, "newest": hi}
+    return {"added": added, "fetched": fetched, "oldest": lo}
 
 
 def pull_flash(src: str, path=None, since=None) -> dict:
@@ -283,16 +320,18 @@ def pull_flash(src: str, path=None, since=None) -> dict:
 
     since: 给了就以它为「要接上的时刻」(补历史空洞用的维护命令 catch_up), 并且一定往前翻;
     不给 = 库里这个来源最新的一条, 翻不翻看 CATCH_UP。
-    → {added 入库行数, fetched 接口给的有效行数, pages 请求了几页, oldest 这次取到的最早一条,
+    → {added 入库行数, fetched 接口给的有效行数, raw 接口给的行数(含没有标题 / 时间认不出、被丢掉的),
+       pages 请求了几页, oldest 这次取到的最早一条,
        before 要接上的那条的时间(不翻页时只是库里原有的最新一条), latest 入库后这个来源最新的一条,
        error None | 失败原因, joined True = 接上了、或者没有要接的(False = 之间可能还有缺口)}"""
-    out = {"added": 0, "fetched": 0, "pages": 0, "oldest": None, "before": None, "latest": None,
+    out = {"added": 0, "fetched": 0, "raw": 0, "pages": 0, "oldest": None, "before": None, "latest": None,
            "error": None, "joined": True}
     con = _conn(path)
     try:
         out["before"] = con.execute("SELECT MAX(pub_time) FROM news_raw WHERE src=?", (src,)).fetchone()[0]
     finally:
         con.close()
+    since = _norm_time(since) if since is not None else None
     if since is not None and (out["before"] is None or out["before"] > since):
         out["before"] = since
     chase = CATCH_UP or since is not None                # 要往前翻: 开关打开了, 或者是维护命令
@@ -305,6 +344,7 @@ def pull_flash(src: str, path=None, since=None) -> dict:
             out["error"] = (f"第 {out['pages'] + 1} 页没取到: " if out["pages"] else "") + f"{type(e).__name__}: {str(e)[:120]}"
             break
         out["pages"] += 1
+        out["raw"] += len(got)
         rows.extend(got)
         part = _oldest(got)
         if part:
@@ -329,24 +369,28 @@ def _oldest(rows):
     return min(pubs) if pubs else None
 
 
-def _count(res: dict) -> int:
-    """pull_flash 的结果 → 旧的调用面要的整数: 入库行数; 第一页就没取到是 -1"""
+def _count(res: dict, name: str) -> int:
+    """pull_flash 的结果 → 旧的调用面要的整数: 入库行数; 第一页就没取到是 -1。
+    取不到 / 翻页中途出错都打印一行: run() 的轮尾、run_rounds() 的收尾走的就是这条路, 除了这里没有别处会报
+    (原先经 akshare 时有「[news] em增量失败: …」这一行)"""
+    if res["error"]:
+        print(f"[news] {name}增量失败: {res['error']}" if not res["pages"] else f"[news] {name}: {res['error']}")
     return -1 if res["error"] and not res["pages"] else res["added"]
 
 
 def refresh_em(path=None) -> int:
     """东财快讯增量(CATCH_UP 打开时往前翻页补齐) → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_EM, path))
+    return _count(pull_flash(SRC_EM, path), "东财快讯")
 
 
 def refresh_sina(path=None) -> int:
     """新浪全球快讯增量 → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_SINA, path))
+    return _count(pull_flash(SRC_SINA, path), "新浪快讯")
 
 
 def refresh_ths(path=None) -> int:
     """同花顺快讯增量 → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_THS, path))
+    return _count(pull_flash(SRC_THS, path), "同花顺快讯")
 
 
 def days_done(src: str, path=None) -> set:
@@ -486,20 +530,20 @@ def refresh(path=None, backfill: bool = True) -> dict:
     for src in FLASH:
         res[src] = pull_flash(src, path)
     _summary(path)
+    # 记下「最近一次拉取」的时刻; 再取官方宏观入库后的最新发布时间(三路快讯的取自各自的拉取结果 —
+    # 任务日志里的「至 …」只用 res["latest"] 这一份)
     con = _conn(path)
     try:
-        res["latest"] = dict(con.execute(
-            "SELECT src, MAX(pub_time) FROM news_raw WHERE src IN (?,?,?,?) GROUP BY src", (SRC_MN, *FLASH)))
+        _stamp_pull(con)
+        res["latest"] = {SRC_MN: con.execute("SELECT MAX(pub_time) FROM news_raw WHERE src=?", (SRC_MN,)).fetchone()[0]}
     finally:
         con.close()
-    cnt = {src: _count(res[src]) for src in FLASH}
+    res["latest"].update({src: res[src]["latest"] for src in FLASH})
+    cnt = {src: _count(res[src], NAME[src]) for src in FLASH}      # 取不到 / 中途出错的来源在这里打印一行
     # D1-31: 「本次增量」行 — _summary是库存快照, 曾以"major_news: 66330行"
     # 混在增量日志流里被误读为本次拉了6万条(用户实测困惑)
     print(f"[news] 本次增量: major_news +{mn['added']}行 · em +{cnt[SRC_EM] or 0} · "
           f"sina +{cnt[SRC_SINA] or 0} · ths +{cnt[SRC_THS] or 0}")
-    for src in FLASH:
-        if res[src]["error"]:
-            print(f"[news] ✗ {NAME[src]}: {res[src]['error']}")
     return res
 
 
@@ -551,17 +595,25 @@ def _flash_line(src, r: dict) -> tuple:
     if r.get("error") and not r.get("pages"):            # 第一页就没取到
         return f"✗ {NAME[src]}: 没取到 — {r['error']}", True
     line = f"{NAME[src]}: +{r.get('added', 0)} 行"
+    raw = r.get("raw")
+    if raw and not r.get("fetched"):                     # 接口给了条目, 一条都用不了: 时间格式变了之类, 算这一路失败
+        return f"✗ {NAME[src]}: 接口返回的 {raw} 条一条都用不了(没有标题, 或时间的格式认不出)", True
+    if "raw" in r:
+        if raw > r.get("fetched", 0):
+            line += f" · ⚠ {raw - r.get('fetched', 0)} 条没有标题或时间认不出, 没有入库"
+        elif not raw and not r.get("added"):
+            line += " · ⚠ 接口回的是空页"
     more = (r.get("pages") or 0) - 1                     # 最新一页之外又翻了几页
-    gap = f", 与库里原有的 {r.get('before')} 之间可能还有缺口"
-    if not r.get("joined", True):
+    if not r.get("joined", True) and r.get("oldest"):    # 没接上(一条可用的都没有时上面已经说过原因)
+        gap = f", 与库里原有的 {r.get('before')} 之间可能还有缺口"
         if r.get("error"):
-            line += f" · ⚠ 往前翻页时出错({r['error']}), 只补到 {r.get('oldest')}{gap}"
+            line += f" · ⚠ 往前翻页时出错({r['error']}), 只补到 {r['oldest']}{gap}"
         elif more > 0:
-            line += f" · ⚠ 往前翻了 {more} 页只补到 {r.get('oldest')}{gap}"
+            line += f" · ⚠ 往前翻了 {more} 页只补到 {r['oldest']}{gap}"
         else:
-            line += f" · ⚠ 接口没有更早的了, 只补到 {r.get('oldest')}{gap}"
-    elif more > 0:
-        line += f" · 往前翻了 {more} 页, 补到 {r.get('oldest')}(接上了库里原有的 {r.get('before')})"
+            line += f" · ⚠ 接口没有更早的了, 只补到 {r['oldest']}{gap}"
+    elif more > 0 and r.get("oldest"):
+        line += f" · 往前翻了 {more} 页, 补到 {r['oldest']}(接上了库里原有的 {r.get('before')})"
     return line + f" · 至 {_day(r.get('latest'))}", False
 
 
@@ -570,9 +622,15 @@ def catch_up(since: str, path=None) -> dict:
     (python fetch_news.py --catch-up "2026-11-27 08:00:00")。不看 CATCH_UP: 这是明确要补。
     想清楚再跑: 补进来的每一行都会排进 AI 分析的队列(每晚只分析 100 条), 新浪一路一天近 2000 条。
     → {来源: pull_flash 的结果}"""
-    if not _PUB_RE.fullmatch(since.strip()):
+    since = str(since or "").strip()
+    if not _PUB_RE.fullmatch(since):
         raise ValueError(f"since 应为 YYYY-MM-DD HH:MM:SS, 收到 {since!r}")
-    res = {src: pull_flash(src, path, since=since.strip()) for src in FLASH}
+    res = {src: pull_flash(src, path, since=since) for src in FLASH}
+    con = _conn(path)
+    try:
+        _stamp_pull(con)
+    finally:
+        con.close()
     for src in FLASH:
         print(f"[news] {_flash_line(src, res[src])[0]}")
     return res
