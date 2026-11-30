@@ -278,8 +278,9 @@ def _row(pub, title, url=None, content=None) -> dict:
 
 def _field(obj, path: str, kind):
     """按路径取接口返回里的那一块('data.fastNewsList' 这样的); 结构变了(字段不在、类型不对)就报错, 并指到
-    第一处不对的地方。不能悄悄当成空列表: 那样接口一改格式, 这一路就永远是「+0 行」还报成功。
-    要的是列表时, 里面每一条都得是对象(条目变了也算结构变了 — 不能悄悄丢掉这一条)"""
+    第一处不对的地方(字段不在和类型不对是两句话: 类型不对也写「没有 x」的话, 排查的人会去查字段名)。
+    不能悄悄当成空列表: 那样接口一改格式, 这一路就永远是「+0 行」还报成功。
+    列表里的条目不在这里查: 偶尔混进一条不是对象的, 只丢那一条(见 _fields)"""
     cur = obj
     seen = []
     for name in path.split("."):
@@ -288,22 +289,38 @@ def _field(obj, path: str, kind):
             raise RuntimeError(f"接口返回的结构变了(没有 {'.'.join(seen)})")
         cur = cur[name]
     if not isinstance(cur, kind):
-        raise RuntimeError(f"接口返回的结构变了(没有 {path})")
-    if kind is list and not all(isinstance(x, dict) for x in cur):
-        raise RuntimeError(f"接口返回的结构变了({path} 里有不是对象的条目)")
+        want = " / ".join(k.__name__ for k in kind) if isinstance(kind, tuple) else kind.__name__
+        raise RuntimeError(f"接口返回的结构变了({path} 的类型变了(要 {want}, 得到 {type(cur).__name__}))")
     return cur
+
+
+def _fields(item):
+    """接口的一个条目 → 取字段的函数(就是 item.get)。条目不是对象的(接口偶尔混进来的占位 / 灰度条目)取什么都没有:
+    这一条会记成脏行 — 计入「接口给的行数」、不入库, 结果里写明丢了几条。只丢这一条, 不连累同一页里其余的
+    (这几个接口每次只取最新一页, 整页丢掉就补不回来了); 整页都是这种条目才算这一路失败"""
+    return item.get if isinstance(item, dict) else (lambda key, default=None: default)
 
 
 def _em_page(cursor):
     """东财快讯的一页(固定 200 条)。cursor: 上一页响应里回的游标(第一页传空)→ (这一页的行, 下一页的游标)"""
     js = _get_json(_EM_URL, {"client": "web", "biz": "web_724", "fastColumn": "102", "sortEnd": cursor,
                              "pageSize": "200", "req_trace": str(int(time.time() * 1000))})
-    items = _field(js, "data.fastNewsList", list)
-    rows = [_row(x.get("showTime"), x.get("title"),
-                 f"https://finance.eastmoney.com/a/{x['code']}.html" if x.get("code") else None, x.get("summary"))
-            for x in items]
-    end = _field(js, "data.sortEnd", (str, int, type(None)))
-    return rows, str(end or "")
+    items = [_fields(x) for x in _field(js, "data.fastNewsList", list)]
+    rows = [_row(g("showTime"), g("title"),
+                 f"https://finance.eastmoney.com/a/{g('code')}.html" if g("code") else None, g("summary")) for g in items]
+    return rows, _em_cursor(js)
+
+
+def _em_cursor(js):
+    """东财翻页用的游标(data.sortEnd)→ "" = 接口回了空的(到头了) / None = 接口没回这一项, 或者类型不对。
+    它只在往前翻页时用得到, 所以不在这里报错: 不往前翻时这一页照常入库(不能因为游标一改名, 把已经解析好的
+    200 条也丢掉); 要往前翻时翻不下去, 由 pull_flash 如实报"""
+    end = js["data"].get("sortEnd")
+    if "sortEnd" not in js["data"]:
+        return None
+    if end is None or end == "":
+        return ""
+    return str(end) if isinstance(end, (str, int)) and not isinstance(end, bool) else None
 
 
 def _sina_page(page, size=20):
@@ -312,8 +329,8 @@ def _sina_page(page, size=20):
     (out/_probe/news_inc/review/probe_drift.py 对照过; 会漏的只有「最前面的条目被撤掉」这种接口行为, 没见过)"""
     js = _get_json(_SINA_URL, {"page": str(page), "page_size": str(size), "zhibo_id": "152", "tag_id": "0",
                                "dire": "f", "dpc": "1", "pagesize": str(size), "type": "1"})
-    items = _field(js, "result.data.feed.list", list)
-    rows = [_row(x.get("create_time"), x.get("rich_text"), None, x.get("rich_text")) for x in items]
+    items = [_fields(x) for x in _field(js, "result.data.feed.list", list)]
+    rows = [_row(g("create_time"), g("rich_text"), None, g("rich_text")) for g in items]
     return rows, page + 1
 
 
@@ -321,15 +338,14 @@ def _ths_page(page, size=20):
     """同花顺快讯的一页(size 条, 默认 20; 要往前翻时用 100): 接口给的时间是 unix 秒"""
     from datetime import datetime
     js = _get_json(_THS_URL, {"page": str(page), "tag": "", "track": "website", "pagesize": str(size)})
-    items = _field(js, "data.list", list)
     rows = []
-    for x in items:
+    for g in [_fields(x) for x in _field(js, "data.list", list)]:
         pub = None
         try:
-            pub = datetime.fromtimestamp(int(x["rtime"])).isoformat(sep=" ", timespec="seconds")
-        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            pub = datetime.fromtimestamp(int(g("rtime"))).isoformat(sep=" ", timespec="seconds")
+        except (TypeError, ValueError, OSError, OverflowError):
             pass
-        rows.append(_row(pub, x.get("title"), x.get("url"), x.get("digest")))
+        rows.append(_row(pub, g("title"), g("url"), g("digest")))
     return rows, page + 1
 
 
@@ -386,6 +402,10 @@ def pull_flash(src: str, path=None, since=None) -> dict:
         if part:
             out["oldest"] = part if out["oldest"] is None or part < out["oldest"] else out["oldest"]
         reached = out["before"] is None or (part is not None and part <= out["before"])
+        if nxt is None:                      # 东财没回翻页用的游标: 不往前翻时用不到它; 要往前翻就翻不下去, 如实报一句
+            if chase:
+                out["error"] = "接口没有回翻页用的游标(data.sortEnd)"
+            break
         if not chase or reached or not got or nxt == key:   # 不往前翻 / 接上了 / 接口没有更早的了 / 不认游标(回的还是同一页)
             break
         key = nxt
@@ -405,28 +425,34 @@ def _oldest(rows):
     return min(pubs) if pubs else None
 
 
-def _count(res: dict, name: str) -> int:
-    """pull_flash 的结果 → 旧的调用面要的整数: 入库行数; 第一页就没取到是 -1。
-    取不到 / 翻页中途出错都打印一行: run() 的轮尾、run_rounds() 的收尾走的就是这条路, 除了这里没有别处会报
-    (原先经 akshare 时有「[news] em增量失败: …」这一行)"""
+def _count(res: dict, src: str) -> int:
+    """pull_flash 的结果 → 旧的调用面要的整数: 入库行数; 这一路取失败了是 -1。
+    「取失败」和任务日志那几行是同一个口径(_flash_line): 第一页没取到、回空页、给了条目却一条都用不了都算,
+    打印的就是任务日志里那一行(只把「空页算失败」加在任务日志那一边的话, 这里遇到空页是静默返回 0)。
+    翻页中途出错不算失败(已取到的照常入库了), 只报一句。
+    run() 的轮尾、run_rounds() 的收尾走的就是这条路, 除了这里没有别处会报"""
+    line, dead = _flash_line(src, res)
+    if dead:
+        print(f"[news] {line}")
+        return -1
     if res["error"]:
-        print(f"[news] {name}增量失败: {res['error']}" if not res["pages"] else f"[news] {name}: {res['error']}")
-    return -1 if res["error"] and not res["pages"] else res["added"]
+        print(f"[news] {NAME[src]}: {res['error']}")
+    return res["added"]
 
 
 def refresh_em(path=None) -> int:
-    """东财快讯增量(CATCH_UP 打开时往前翻页补齐) → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_EM, path), "东财快讯")
+    """东财快讯增量(CATCH_UP 打开时往前翻页补齐) → 入库行数; 这一路取失败了返回 -1(见 _count)"""
+    return _count(pull_flash(SRC_EM, path), SRC_EM)
 
 
 def refresh_sina(path=None) -> int:
-    """新浪全球快讯增量 → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_SINA, path), "新浪快讯")
+    """新浪全球快讯增量 → 入库行数; 这一路取失败了返回 -1(见 _count)"""
+    return _count(pull_flash(SRC_SINA, path), SRC_SINA)
 
 
 def refresh_ths(path=None) -> int:
-    """同花顺快讯增量 → 入库行数, 第一页就没取到返回 -1"""
-    return _count(pull_flash(SRC_THS, path), "同花顺快讯")
+    """同花顺快讯增量 → 入库行数; 这一路取失败了返回 -1(见 _count)"""
+    return _count(pull_flash(SRC_THS, path), SRC_THS)
 
 
 def days_done(src: str, path=None) -> set:
@@ -575,7 +601,7 @@ def refresh(path=None, backfill: bool = True) -> dict:
     finally:
         con.close()
     res["latest"].update({src: res[src]["latest"] for src in FLASH})
-    cnt = {src: _count(res[src], NAME[src]) for src in FLASH}      # 取不到 / 中途出错的来源在这里打印一行
+    cnt = {src: _count(res[src], src) for src in FLASH}          # 取不到 / 中途出错的来源在这里打印一行
     # D1-31: 「本次增量」行 — _summary是库存快照, 曾以"major_news: 66330行"
     # 混在增量日志流里被误读为本次拉了6万条(用户实测困惑)
     print(f"[news] 本次增量: major_news +{mn['added']}行 · em +{cnt[SRC_EM] or 0} · "
@@ -634,8 +660,8 @@ def _flash_line(src, r: dict) -> tuple:
     raw = r.get("raw")
     if raw and not r.get("fetched"):                     # 接口给了条目, 一条都用不了: 时间格式变了之类, 算这一路失败
         return f"✗ {NAME[src]}: 接口返回的 {raw} 条一条都用不了(没有标题, 或时间的格式认不出)", True
-    if "raw" in r and not raw and not r.get("added"):
-        # 接口回的是空页。这三路平时一直有新条目, 空页多半是返回格式变了(解析不出的结构也走这里): 算失败。
+    if r.get("raw") == 0:
+        # 接口回的是空页。这三路平时一直有新条目, 空页多半是返回格式变了: 算失败。
         # 往前翻到后面才是空页是另一回事(接口没有更早的了), 那时 raw 不为 0
         return f"✗ {NAME[src]}: 接口回的是空页(这个接口平时一直有新条目, 多半是返回格式变了)", True
     if "raw" in r and raw > r.get("fetched", 0):

@@ -391,7 +391,8 @@ def test_new_items_arriving_while_paging_by_page_number_do_not_skip_anything(db,
 
 def test_cli_paths_print_flash_failures(db, monkeypatch, chase, capsys):
     """run() 的轮尾与 run_rounds() 的收尾调的是 refresh_em 这些旧的调用面: 取不到要打印一行原因。
-    原先经 akshare 的时候有「[news] em增量失败: …」, 改成直接请求接口后只剩一个没人看的 -1(评审发现)"""
+    原先经 akshare 的时候有「[news] em增量失败: …」, 改成直接请求接口后只剩一个没人看的 -1(评审发现)。
+    打印的就是任务日志里那一行"""
     down = {"": RuntimeError("连接超时")}
     _fake_get(monkeypatch, _EM_URL=down, _SINA_URL={1: RuntimeError("连接超时")}, _THS_URL={1: RuntimeError("连接超时")})
     monkeypatch.setattr(FN.T, "has_token", lambda: True)
@@ -400,10 +401,10 @@ def test_cli_paths_print_flash_failures(db, monkeypatch, chase, capsys):
     monkeypatch.setattr("time.sleep", lambda s: None)
     FN.run("20260105", "20260105", db)                                # tail=True: 轮尾会调 refresh_em
     out = capsys.readouterr().out
-    assert "[news] 东财快讯增量失败: RuntimeError: 连接超时" in out, out
+    assert "[news] ✗ 东财快讯: 没取到 — RuntimeError: 连接超时" in out, out
     for fn, name in ((FN.refresh_sina, "新浪快讯"), (FN.refresh_ths, "同花顺快讯")):
         assert fn(db) == -1
-        assert f"[news] {name}增量失败: RuntimeError: 连接超时" in capsys.readouterr().out
+        assert f"[news] ✗ {name}: 没取到 — RuntimeError: 连接超时" in capsys.readouterr().out
     # 翻页中途出错的也一样说(已经取到的不算失败)
     _seed(db, FN.SRC_EM, ["2026-11-27 16:39:52"])
     _fake_get(monkeypatch, _EM_URL={"": _em([("2026-11-28 22:01:00", "a", ""), ("2026-11-28 07:57:21", "b", "")], "游标1"),
@@ -411,6 +412,53 @@ def test_cli_paths_print_flash_failures(db, monkeypatch, chase, capsys):
     assert FN.refresh_em(db) == 2
     out = capsys.readouterr().out
     assert "[news] 东财快讯: 第 2 页没取到: ValueError: Expecting value" in out, out
+
+
+def test_old_call_surface_treats_an_empty_page_as_a_failure_too(db, monkeypatch, capsys):
+    """旧的调用面(refresh_em 这些, 回补驱动的轮尾 / 收尾在用)遇到「接口回空页」「给了条目却一条都用不了」:
+    和任务日志那几行是同一个口径 — 打印一行 ✗、返回 -1(353b0a2 之后的评审发现: 「空页算失败」只加在了任务日志
+    那一边, 这里的 refresh_em 遇到空页是静默返回 0, 这一路悄悄停更也没有一行日志)"""
+    _fake_get(monkeypatch, _EM_URL={"": _em([], "")})
+    assert FN.refresh_em(db) == -1
+    assert "[news] ✗ 东财快讯: 接口回的是空页" in capsys.readouterr().out
+    _fake_get(monkeypatch, _SINA_URL={1: _sina([("2026/11/30 09:00", "时间格式变了")])})
+    assert FN.refresh_sina(db) == -1
+    assert "[news] ✗ 新浪快讯: 接口返回的 1 条一条都用不了" in capsys.readouterr().out
+
+
+def test_an_odd_item_costs_only_that_item(db, monkeypatch):
+    """列表里混进一条不是对象的条目(占位 / 灰度): 只丢这一条, 同一页里其余的照常入库, 日志里写明丢了几条;
+    整页都是这种条目才算这一路失败(353b0a2 把它定成了「整页结构变了」: 东财一页 200 条会连坐 199 条, 而每次只取
+    最新一页, 丢掉的这一页再也补不回来 — 评审发现)"""
+    t9 = int(dt.datetime(2026, 11, 30, 9, 0).timestamp())
+
+    def page(src, good):
+        """这一路接口的一页: 一条好条目 + 一条不是对象的。各路的标题不同 — 入库时跨来源按标题去重"""
+        title = f"条目还在·{src}"
+        if src == FN.SRC_EM:
+            return {"data": {"fastNewsList": [dict(good, title=title, showTime="2026-11-30 09:00:00", summary="摘要",
+                                                   code="2026113000"), "x"], "sortEnd": ""}}
+        if src == FN.SRC_SINA:
+            return {"result": {"data": {"feed": {"list": ["x", dict(good, rich_text=title, create_time="2026-11-30 09:00:00")]}}}}
+        return {"data": {"list": [None, dict(good, title=title, rtime=t9)]}}
+
+    feeds = ((FN.SRC_EM, "_EM_URL"), (FN.SRC_SINA, "_SINA_URL"), (FN.SRC_THS, "_THS_URL"))
+    for src, attr in feeds:
+        _fake_get(monkeypatch, **{attr: (lambda get, params, body=page(src, {}): body)})
+        res = FN.pull_flash(src, db)
+        assert (res["raw"], res["fetched"], res["added"], res["error"], res["latest"]) == (
+            2, 1, 1, None, "2026-11-30 09:00:00"), (src, res)
+        assert FN._flash_line(src, res) == (
+            f"{FN.NAME[src]}: +1 行 · ⚠ 1 条没有标题或时间认不出, 没有入库 · 至 2026-11-30 09:00:00", False), src
+        assert [r[:2] for r in _rows(db, src)] == [("2026-11-30 09:00:00", f"条目还在·{src}")], src
+    # 整页都是这种条目: 和「给了条目却一条都用不了」一样, 算这一路失败
+    for src, attr, body in ((FN.SRC_EM, "_EM_URL", {"data": {"fastNewsList": ["x"], "sortEnd": ""}}),
+                            (FN.SRC_SINA, "_SINA_URL", {"result": {"data": {"feed": {"list": ["x"]}}}}),
+                            (FN.SRC_THS, "_THS_URL", {"data": {"list": [None]}})):
+        _fake_get(monkeypatch, **{attr: (lambda get, params, body=body: body)})
+        res = FN.pull_flash(src, db)
+        assert (res["raw"], res["fetched"], res["error"]) == (1, 0, None), (src, res)
+        assert FN._flash_line(src, res) == (f"✗ {FN.NAME[src]}: 接口返回的 1 条一条都用不了(没有标题, 或时间的格式认不出)", True), src
 
 
 def test_summary_lines_when_a_feed_gives_nothing_usable(db, monkeypatch, chase):
@@ -451,19 +499,15 @@ def test_summary_lines_when_a_feed_gives_nothing_usable(db, monkeypatch, chase):
 
 
 def test_a_changed_response_shape_is_a_failure_for_every_feed(db, monkeypatch):
-    """接口是 200, 但返回的结构变了(字段改名 / 回了一个错误对象 / 条目变了): 三路都要当成这一路取失败。
+    """接口是 200, 但返回的结构变了(字段改名 / 回了一个错误对象 / 类型不对): 三路都要当成这一路取失败。
     (复核发现: 新浪 / 同花顺会 KeyError 被记成失败, 东财的解析却把认不出的结构悄悄变成了空列表 —
-    修「空页算失败」之前, 它是「+0 行、成功」。条目不是对象的也算结构变了: 三路一个规矩, 不悄悄丢掉那一条)"""
+    修「空页算失败」之前, 它是「+0 行、成功」)。报错要指对方向: 字段不在和类型不对是两句话 —
+    类型不对也写「没有 x」的话, 排查的人会去查字段名(353b0a2 之后的评审发现)。
+    条目不是对象是另一回事, 见 test_an_odd_item_costs_only_that_item"""
     cases = ((FN.SRC_EM, "_EM_URL", {"data": {"other": []}}, "没有 data.fastNewsList"),      # 字段改名
              (FN.SRC_EM, "_EM_URL", {"code": 500, "message": "系统异常"}, "没有 data"),       # 200 但回的是错误对象
-             (FN.SRC_EM, "_EM_URL", {"data": {"fastNewsList": [{"title": "条目还在", "showTime": "2026-11-30 09:00:00"}, "x"],
-                                                    "sortEnd": ""}}, "data.fastNewsList 里有不是对象的条目"),
-             (FN.SRC_EM, "_EM_URL", {"data": {"fastNewsList": [], "sortEnd": {"a": 1}}}, "没有 data.sortEnd"),   # 类型不对
              (FN.SRC_SINA, "_SINA_URL", {"result": {"code": -1, "message": "拒绝"}}, "没有 result.data"),
-             (FN.SRC_SINA, "_SINA_URL", {"result": {"data": {"feed": {"list": ["x", {"rich_text": "条目还在"}]}}}},
-              "result.data.feed.list 里有不是对象的条目"),
-             (FN.SRC_THS, "_THS_URL", {"data": {"list": None}}, "没有 data.list"),            # 类型不对
-             (FN.SRC_THS, "_THS_URL", {"data": {"list": [None]}}, "data.list 里有不是对象的条目"),
+             (FN.SRC_THS, "_THS_URL", {"data": {"list": None}}, "data.list 的类型变了(要 list, 得到 NoneType)"),
              (FN.SRC_THS, "_THS_URL", [], "没有 data"))                                     # 整个返回都不是对象
     for src, attr, body, what in cases:
         _fake_get(monkeypatch, **{attr: (lambda get, params, body=body: body)})
@@ -471,6 +515,27 @@ def test_a_changed_response_shape_is_a_failure_for_every_feed(db, monkeypatch):
         assert (res["pages"], res["raw"], res["error"]) == (0, 0, f"RuntimeError: 接口返回的结构变了({what})"), (src, res)
         assert FN._flash_line(src, res) == (f"✗ {FN.NAME[src]}: 没取到 — RuntimeError: 接口返回的结构变了({what})", True), src
         assert _rows(db, src) == [], f"{src}: 结构变了的时候一条都不入库"
+
+
+def test_em_cursor_is_only_needed_when_paging(db, monkeypatch):
+    """东财翻页用的游标(data.sortEnd)只在往前翻页时用得到: 接口没回它(或者类型不对)时, 不往前翻就照常把这一页入库;
+    要往前翻就翻不下去, 如实报一句。353b0a2 把它定成了必需字段: 游标一改名, 已经解析好的 200 条也跟着丢掉
+    (独立评审的意见)"""
+    for i, extra in enumerate(({}, {"sortEnd": {"a": 1}}, {"sortEnd": ["x"]})):      # 没回游标 / 类型不对
+        body = {"data": dict({"fastNewsList": [{"title": f"条目还在{i}", "showTime": "2026-11-30 09:00:00",
+                                                "summary": "摘要", "code": f"202611300{i}"}]}, **extra)}
+        get = _fake_get(monkeypatch, _EM_URL={"": body})
+        res = FN.pull_flash(FN.SRC_EM, db)                         # 默认不往前翻: 照常入库
+        assert (res["pages"], res["raw"], res["added"], res["error"], res["joined"]) == (1, 1, 1, None, True), res
+        assert len(get.calls) == 1
+        # 维护命令给了时刻, 要往前翻: 这一页照常入库, 但翻不下去 — 说是因为没有游标, 不是「接口没有更早的了」
+        _fake_get(monkeypatch, _EM_URL={"": body})
+        res = FN.pull_flash(FN.SRC_EM, db, since="2026-11-29 00:00:00")
+        assert (res["pages"], res["raw"], res["error"], res["joined"]) == (
+            1, 1, "接口没有回翻页用的游标(data.sortEnd)", False), res
+        assert FN._flash_line(FN.SRC_EM, res) == (
+            "东财快讯: +0 行 · ⚠ 往前翻页时出错(接口没有回翻页用的游标(data.sortEnd)), 只补到 2026-11-30 09:00:00, "
+            "与库里原有的 2026-11-29 00:00:00 之间可能还有缺口 · 至 2026-11-30 09:00:00", False), res
 
 
 def test_times_with_a_fractional_or_offset_suffix_are_still_accepted(db, monkeypatch):
@@ -724,47 +789,84 @@ def test_news_stats_include_the_last_pull(server_app, db):
     assert isinstance(r["last_run"]["id"], int)
 
 
-def test_news_stats_give_the_start_time_to_the_microsecond(server_app, db):
-    """last_run 再带一个带微秒的开始时间 started: 页面拿它和入队接口给的入队时刻比, 认「哪一个任务才是这次点击的」。
-    at 只到分钟(是给页面显示的): 同一分钟里点击之前跑的那个任务, 靠它分不开。带微秒是为了把认错的窗口压到一个时钟
-    刻度以内 — 精确到秒的话, 入队的同一秒里、之前点的那一次会被认成这次的结果。微秒要原样过一遍库(存进去再读出来)"""
+def _ok_refresh(path=None, backfill=True):
+    return {"latest": {FN.SRC_MN: "2026-12-01 00:00:00"},
+            "major_news": {"added": 0, "recent": [], "backfill": False, "backfilled": 0, "backfill_added": 0, "limited": False},
+            **{s: _res(added=0, pages=1) for s in FN.FLASH}}
+
+
+def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app, monkeypatch):
+    """点「增量拉取」的接口回一个入队序号 seq; 之后查状态时带上它(?seq=), 接口回「这一个任务现在的状态」ticket:
+    "queued" 还在排队 / "running" 在跑 / "done" "fail" 跑完了 / 空 = 这个序号在本进程里既没在排队也没跑过
+    (多半是服务重启过 — 排队的任务是内存里的)。页面靠它认「哪一个任务才是这次点击的」, 不用页面记的编号、
+    不拿钟去比(353b0a2 之后的评审意见)"""
+    from server import jobs as J
+    monkeypatch.setattr(FN, "refresh", _ok_refresh)
+    c = server_app["client"]
+    stats = "/admin/api/macro/news/stats"
+    seq = c.post("/admin/api/macro/news/fetch", json={"mode": "incremental"}).get_json().get("seq")
+    assert isinstance(seq, int), seq
+    assert c.get(f"{stats}?seq={seq}").get_json()["ticket"] == "queued"
+    assert "ticket" not in c.get(stats).get_json()                # 没带序号: 不多这一项
+
+    def run_queued():                                             # 工作线程取走它、跑完
+        with server_app["app"].app_context():
+            J._execute(J._q.get_nowait())
+    run_queued()
+    assert c.get(f"{stats}?seq={seq}").get_json()["ticket"] == "done"
+
+    def boom(path=None, backfill=True):
+        raise RuntimeError("模拟: 断网")
+    monkeypatch.setattr(FN, "refresh", boom)
+    seq2 = c.post("/admin/api/macro/news/fetch", json={"mode": "incremental"}).get_json()["seq"]
+    run_queued()
+    assert c.get(f"{stats}?seq={seq2}").get_json()["ticket"] == "fail"
+    assert c.get(f"{stats}?seq={seq2 + 1000}").get_json()["ticket"] is None      # 从没入过队的序号
+
+
+def test_ticket_of_a_job(server_app, monkeypatch):
+    """jobs.enqueue(…, ticket=[…]) 把入队序号交给调用方; jobs.ticket(序号) 在任务的整个生命周期里都说得准:
+    排队中 → 在跑(任务体执行期间查也是「在跑」, 不是「没这个任务」) → 跑完(成功 / 失败)。
+    任务行没建成(库出错)之后不能永远说它在跑; 服务重启过(内存里的队列和登记都没了)是空"""
+    from server import jobs as J
     from server import db as _db
     from server.models import Job
-    c = server_app["client"]
-    with server_app["app"].app_context():
-        _db.session.add(Job(kind="news_inc", target="宏观新闻·增量", trigger="manual", status="fail", rc=1,
-                            started_at=dt.datetime(2026, 11, 30, 2, 26, 28, 123456)))
-        _db.session.commit()
-    r = c.get("/admin/api/macro/news/stats").get_json()
-    assert (r["last_run"]["at"], r["last_run"]["started"]) == ("2026-11-30 02:26", "2026-11-30 02:26:28.123456")
+    ticket, seen = [], []
 
+    def fn(append):
+        seen.append(J.ticket(ticket[0]))                         # 任务体执行期间: 这个序号是「在跑」
+        append("做完了")
+        return 0
+    ok, _msg = J.enqueue("news_inc", fn, target="宏观新闻·增量", ticket=ticket)
+    seq = ticket[0]
+    assert ok and isinstance(seq, int) and J.ticket(seq) == "queued"
 
-def test_news_fetch_returns_the_enqueue_moment_taken_before_the_job_can_start(server_app, monkeypatch):
-    """点「增量拉取」的接口回一个入队时刻 at(服务器的钟, 带微秒): 页面认「开始时间不早于它的任务就是这次点击的」
-    (任务都是入队之后才开始的)。它必须在入队之前取 — 取在入队之后的话, 工作线程恰好在这一瞬起跑的任务开始时间
-    会比它早, 页面就认不出自己的任务, 白等 15 分钟"""
-    from server import jobs as J
-    monkeypatch.setattr(FN, "refresh", lambda path=None, backfill=True: {
-        "latest": {FN.SRC_MN: "2026-12-01 00:00:00"},
-        "major_news": {"added": 0, "recent": [], "backfill": False, "backfilled": 0, "backfill_added": 0, "limited": False},
-        **{s: _res(added=0, pages=1) for s in FN.FLASH}})
-    clock = [dt.datetime(2026, 12, 1, 10, 30, 5, 400000)]        # 工作线程给任务记开始时间用的就是这个钟
-    monkeypatch.setattr(J, "_now", lambda: clock[0])
-    real = J.enqueue
-
-    def enqueue_and_the_worker_starts_at_once(*a, **k):
-        ok = real(*a, **k)
-        with server_app["app"].app_context():                    # 工作线程立刻取走并起跑(还在入队这一刻)
+    def run():
+        with server_app["app"].app_context():
             J._execute(J._q.get_nowait())
-        clock[0] += dt.timedelta(seconds=2)                      # 入队这个调用又过了 2 秒才返回
-        return ok
-    monkeypatch.setattr(J, "enqueue", enqueue_and_the_worker_starts_at_once)
-    r = server_app["client"].post("/admin/api/macro/news/fetch", json={"mode": "incremental"})
-    at = r.get_json().get("at")
-    assert r.status_code == 200 and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}", at or ""), r.get_json()
-    last = server_app["client"].get("/admin/api/macro/news/stats").get_json()["last_run"]
-    assert (last["started"], last["status"]) == ("2026-12-01 10:30:05.400000", "done"), last
-    assert at <= last["started"], f"入队时刻({at})晚于这次任务的开始时间({last['started']}): 页面会认不出它"
+    run()
+    with server_app["app"].app_context():                        # 任务跑完之后 ticket() 要查任务表, 得有应用上下文(接口里本来就有)
+        jid = J._seq_jobs[seq]
+        row = _db.session.get(Job, jid)
+        assert (row.kind, row.status, seen, J.ticket(seq)) == ("news_inc", "done", ["running"], "done")
+
+    ticket2 = []
+    J.enqueue("news_inc", fn, target="宏观新闻·增量", ticket=ticket2)
+
+    class Broken:
+        def __init__(self, *a, **k):
+            raise RuntimeError("建不出任务行")
+    with monkeypatch.context() as m:                              # 只在这一段里让「建任务行」失败
+        m.setattr("server.models.Job", Broken)
+        run()
+    assert J.ticket(ticket2[0]) is None, "任务行没建成: 这个序号查出来必须是空, 不能永远「在跑」"
+    # 起跑了、任务表里的行还没建成的那一下(几毫秒的窗口): 页面正好在这时查, 不能说它「没跑」
+    J._seq_jobs[seq] = None
+    with server_app["app"].app_context():
+        assert J.ticket(seq) == "running", "刚起跑、行还没建成: 要说它在跑"
+    J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
+    J._seq_jobs.clear()
+    assert J.ticket(seq) is None and J.ticket(ticket2[0]) is None
 
 
 def test_news_stats_read_last_pull_even_when_the_row_counts_fail(server_app, db, monkeypatch):
@@ -833,4 +935,4 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
     # 条数写死(不是只卡下限): 删掉用例时这里先发现
-    assert n == 23 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    assert n == 24 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]

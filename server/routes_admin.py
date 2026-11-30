@@ -1029,13 +1029,14 @@ def api_macro_news_stats():
     if last is not None:
         out["last_run"] = {"id": last.id, "status": last.status, "rc": last.rc,
                            "at": last.started_at.strftime("%Y-%m-%d %H:%M") if last.started_at else "",
-                           # 开始时间, 服务器的钟, 带微秒: 页面拿它和入队接口给的入队时刻比, 认「这一个任务是不是这次点击的」
-                           # (at 只到分钟, 是给页面显示的)
-                           "started": last.started_at.strftime("%Y-%m-%d %H:%M:%S.%f") if last.started_at else "",
                            "duration": last.duration_s,
                            # 任务日志里属于这次拉取的那几行(去掉「开始 / 结束」两行)
                            "detail": [ln for ln in (last.log or "").splitlines()
                                       if ln.strip() and not ln.startswith("[")]}
+    seq = request.args.get("seq", type=int)
+    if seq is not None:                         # 带了入队序号: 多回「这一个任务现在的状态」, 页面凭它认任务(见入队接口)
+        from server import jobs
+        out["ticket"] = jobs.ticket(seq)
     return jsonify(out)
 
 
@@ -1045,7 +1046,7 @@ def api_macro_news_fetch():
     """D1-28 N1: 抓取控制 — mode=backfill(全史回补)/incremental(近3日+em)。
     D1-31: incremental亦入队 — 曾同步'秒级', 实际含tushare限频重试+三路
     快讯+渐进回补10日, 阻塞请求分钟级且与更新链并发写macro.db
-    入队成功时回 at(入队时刻, 带微秒): 数据管理页靠它认「哪一个任务才是这次点击的」(见下)"""
+    入队成功时回 seq(入队序号): 数据管理页查状态时带上它, 靠它认「哪一个任务才是这次点击的」(见 jobs.ticket)"""
     from server import jobs
     d = request.get_json(force=True, silent=True) or {}
     mode = d.get("mode", "incremental")
@@ -1064,13 +1065,12 @@ def api_macro_news_fetch():
         for ln in lines:              # 每个来源一行: 新增多少、到哪天、哪里失败。原先这里只有一句没有数字的「完成」—
             append(ln)                # 抓取过程的打印进的是服务日志, 任务日志里什么也看不出来
         return 1 if failed else 0     # 有来源没取到: 任务记为失败(原先照样报成功)
-    # 入队时刻(服务器的钟, 带微秒): 页面等的是「开始时间(last_run.started)不早于它的任务」— 任务都是入队之后才开始的,
-    # 开始时间也是这个钟给的。必须在入队之前取: 取在入队之后的话, 工作线程恰好在这一瞬起跑的任务开始时间会比它早,
-    # 页面就认不出它了
-    at = jobs._now().strftime("%Y-%m-%d %H:%M:%S.%f")
-    ok, msg = jobs.enqueue("news_inc", fn, target="宏观新闻·增量", trigger="manual")
+    # 入队序号交给页面: 页面每 2 秒带着它查一次状态, 等「这一个任务」结束 — 序号是这一个进程发给这一次入队的,
+    # 不用页面记的任务编号, 也不用拿钟去比(两个钟有偏差、系统时钟被调整都会认错)
+    ticket = []
+    ok, msg = jobs.enqueue("news_inc", fn, target="宏观新闻·增量", trigger="manual", ticket=ticket)
     return jsonify({"ok": bool(ok), "msg": msg + (" — 进度与结果见任务中心" if ok else ""),
-                    **({"at": at} if ok else {})}), \
+                    **({"seq": ticket[0]} if ok else {})}), \
         (200 if ok else 409)
 
 

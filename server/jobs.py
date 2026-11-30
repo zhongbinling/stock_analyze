@@ -186,12 +186,14 @@ def queue_size() -> int:
 # 任务运行中心: 排队登记簿(镜像内存队列, deque快照) + 暂停开关 + 心跳
 _queue_log = collections.deque(maxlen=40)      # 入队序号→条目
 _q_seq = itertools.count(1)
+_seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 建不成是 -1)
+_SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
 HEARTBEAT_FILE = ROOT / "data" / "task_heartbeat.json"
 _HEARTBEAT_TTL = 900                           # 心跳有效期(秒): 超时视为进程已死
 
 
-def enqueue(kind, fn, target="", trigger="manual", _force=False):
+def enqueue(kind, fn, target="", trigger="manual", _force=False, ticket=None):
     """入队; 返回 (ok, msg) — 登记簿同步记录(kind/target/序号/时间)
     D1-30: 同(kind,target)去重 — queued/running态的重复入队直接拒。
     曾致冲突: 手动补全与定时链叠加时同任务连跑两遍(全史回补类白烧
@@ -207,13 +209,33 @@ def enqueue(kind, fn, target="", trigger="manual", _force=False):
     if _q.qsize() >= QUEUE_CAP:
         return False, "任务队列已满(20), 请稍后再试"
     seq = next(_q_seq)
-    item = {"kind": kind, "fn": fn, "target": target, "trigger": trigger}
+    item = {"kind": kind, "fn": fn, "target": target, "trigger": trigger, "seq": seq}
     _q.put(item)
     _queue_log.append({"seq": seq, "kind": kind, "target": target,
                        "trigger": trigger,
                        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                        "state": "queued"})
+    if ticket is not None:                       # 把这一次的入队序号交给调用方: 页面凭它认「哪一个任务才是我这次入队的」(见 ticket)
+        ticket.append(seq)
     return True, "已加入队列"
+
+
+def ticket(seq):
+    """入队序号 → 它那个任务现在的状态: "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 /
+    None = 这个序号在本进程里既没在排队也没跑过(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
+    起跑了但任务表里的行没建成也是 None)。
+    给页面认「哪一个任务才是我这次入队的」用 — 入队接口把序号回给页面, 页面查状态时带上它。
+    靠它而不是靠时间或页面记的编号: 序号是这一个进程发给这一次入队的, 不会认错。"""
+    if seq in _seq_jobs:
+        jid = _seq_jobs[seq]
+        if jid is None:
+            return "running"
+        if jid < 0:
+            return None
+        from server.models import Job
+        row = db.session.get(Job, jid)
+        return row.status if row is not None else None
+    return "queued" if any(e.get("seq") == seq and e.get("state") == "queued" for e in _queue_log) else None
 
 
 def queue_snapshot() -> list:
@@ -302,6 +324,11 @@ def _execute(item):
       残留running条目会把同键入队死锁到重启;
     - 任何DB层异常不外泄杀worker(循环另有兜底), 任务行收尾失败只打日志"""
     from server.models import Job
+    seq = item.get("seq")
+    if seq is not None:                        # 页面凭序号查这个任务(见 ticket): 先记下「起跑了」, 任务表里的行建成后再记编号
+        _seq_jobs[seq] = None
+        while len(_seq_jobs) > _SEQ_KEEP:
+            _seq_jobs.popitem(last=False)
     for e in _queue_log:                       # 任务运行中心: 消费登记簿条目
         if e.get("state") == "queued" and e["kind"] == item["kind"]                 and e["target"] == item["target"]:
             e["state"] = "running"
@@ -327,6 +354,8 @@ def _execute(item):
                   status="running", started_at=_now())
         db.session.add(job)
         db.session.commit()
+        if seq is not None:
+            _seq_jobs[seq] = job.id
         append(f"[{utcnow_str()}] 开始: {item['kind']} {item['target'] or ''}")
         rc = int(item["fn"](append) or 0)
     except Exception as e:  # noqa: BLE001
@@ -341,6 +370,8 @@ def _execute(item):
                     and e["target"] == item["target"]):
                 e["state"] = "done"
                 break
+    if seq is not None and _seq_jobs.get(seq) is None:   # 起跑了但任务行没建成(库出错): 不能让页面一直以为它在跑
+        _seq_jobs[seq] = -1
     if job is not None:
         try:
             job.rc = rc

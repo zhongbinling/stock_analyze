@@ -4,10 +4,12 @@
 // 起因(2026-11-30 用户反馈): 点了「增量拉取」, 卡片上的日期还停在 11-27。原先的写法是点击后固定第 20 秒刷新一次卡片,
 // 而任务要 20 ~ 30 秒(三路快讯最后才写库), 刷新时数据还没进库, 之后也不再刷新。所以这里重点验:
 // 任务没结束之前卡片不动、结束后才刷新并给出结论 — 并且认得出「哪一个任务才是这一次点击的」:
-//   · 入队接口回一个入队时刻(服务器的钟, 带微秒); 「开始时间不早于它的最新的那一个已结束任务」就是这次的任务。
-//     任务很快就结束(断网时每一路都秒失败)也认得出; 入队之前刚跑完的那个任务(哪怕同一秒、只早 1 微秒)不会被认错;
-//     接口没带入队时刻的话什么都不认(宁可等到超时);
-//   · 页面不拿浏览器的钟去比: 沙箱里的 Date 一碰就报错(见 open), 所以这里每一条用例都在验这一点;
+//   · 入队接口回一个入队序号 seq; 之后每次查状态都带着它(?seq=), 接口回「这一个任务现在的状态」ticket:
+//     queued 排队中 / running 在跑 / done、fail 跑完了 / null 这个序号既不在排队也没跑过(多半是服务重启过)。
+//     任务很快就结束(断网时每一路都秒失败)也认得出; 状态里最新的那个任务是以前跑完的不会被认错;
+//     服务重启把排队的任务弄丢了, 下一次查询就如实说; 排在别的任务后面时按钮旁也如实说;
+//   · 页面不和任何钟打交道: 沙箱里的 Date 一碰就报错(见 open), 所以这里每一条用例都在验这一点;
+//   · 接口没回序号(页面是新模板、服务进程还是旧代码): 认不出这一次的任务, 不等, 如实说;
 //   · 入队被拒(同一个任务正在跑): 等它跑完再刷新; 别的拒绝原因留在按钮旁, 不一直等。
 // 由 tests/test_news_incremental.py 调用; 断言失败退出码 1。
 'use strict';
@@ -34,21 +36,20 @@ const SRC = [
 const total = s => s.reduce((a, v) => a + v.rows, 0);
 const clone = o => JSON.parse(JSON.stringify(o));
 const shown = s => s.map(v => `${v.name}: <b>${v.rows}</b>条/${v.days}日(${v.first}~${v.last})`).join(' · ');
-// last_run: at 只到分钟(页面显示用), started 带微秒(页面拿它认任务) — 和接口给的一样
-const PREV_RUN = {id: 569, status: 'done', rc: 0, at: '2026-11-29 02:15', started: '2026-11-29 02:15:40.318204', duration: 27.9, detail: [
+const PREV_RUN = {id: 569, status: 'done', rc: 0, at: '2026-11-29 02:15', duration: 27.9, detail: [
   '官方宏观: 近 3 日 +0 行 · 渐进回补 10 日 +0 行 · 至 2026-11-28',
   '东财快讯: +14 行 · 至 2026-11-29 02:10:20', '新浪快讯: +19 行 · 至 2026-11-29 02:13:55',
   '同花顺快讯: +2 行 · 至 2026-11-28 22:37:40', '增量拉取完成: 共新增 35 行']};
-const RUN_DONE = {id: 572, status: 'done', rc: 0, at: '2026-11-29 23:39', started: '2026-11-29 23:39:06.003512', duration: 21.2, detail: [
+const RUN_DONE = {id: 572, status: 'done', rc: 0, at: '2026-11-29 23:39', duration: 21.2, detail: [
   '官方宏观: 近 3 日 +1 行 · 渐进回补 3 日 +0 行 · 至 2026-11-29',
   '东财快讯: +168 行 · 至 2026-11-29 23:26:38', '新浪快讯: +17 行 · 至 2026-11-29 23:39:14',
   '同花顺快讯: +12 行 · 至 2026-11-28 22:27:50', '增量拉取完成: 共新增 198 行']};
-const RUN_FAIL = {id: 573, status: 'fail', rc: 1, at: '2026-11-30 02:26', started: '2026-11-30 02:26:10.507331', duration: 28.3, detail: [
+const RUN_FAIL = {id: 573, status: 'fail', rc: 1, at: '2026-11-30 02:26', duration: 28.3, detail: [
   '官方宏观: 近 3 日 +4 行 · 至 2026-11-30', '✗ 同花顺快讯: 没取到 — RuntimeError: 连接超时',
   '增量拉取完成, 但有来源没取到: 同花顺快讯(见上)']};
 const BEFORE = () => ({total: total(SRC), last_pull: '2026-11-29 02:15:45', last_fetch: '2026-11-29 02:15:28',
                       sources: clone(SRC), last_run: clone(PREV_RUN)});
-const RUNNING = () => Object.assign(BEFORE(), {last_run: {id: 572, status: 'running', rc: null, at: RUN_DONE.at, started: RUN_DONE.started,
+const RUNNING = () => Object.assign(BEFORE(), {last_run: {id: 572, status: 'running', rc: null, at: RUN_DONE.at,
                                                           duration: null, detail: []}});
 const AFTER = () => {
   const s = clone(SRC);
@@ -56,13 +57,11 @@ const AFTER = () => {
   Object.assign(s[2], {rows: 1006}); Object.assign(s[3], {rows: 604, days: 25, last: '2026-11-29'});
   return {total: total(s), last_pull: '2026-11-29 23:39:52', last_fetch: '2026-11-29 23:39:24', sources: s, last_run: clone(RUN_DONE)};
 };
-const OK = {ok: true, msg: '已加入队列 — 进度与结果见任务中心', at: '2026-11-29 23:39:05.412770'};   // 入队接口的返回: at = 入队时刻
+const FAILED_RUN = () => Object.assign(AFTER(), {last_run: clone(RUN_FAIL)});
+const OK = {ok: true, msg: '已加入队列 — 进度与结果见任务中心', seq: 573};      // 入队接口的返回: seq = 入队序号
 const E = new Error('HTTP 502');                       // 一次出错的查询
-// 夹具自检: 这次点击 23:39:05.412770 入队, 它的任务(572)是 23:39:06.003512 才开始跑的
-assert(OK.at === '2026-11-29 23:39:05.412770' && RUN_DONE.started === '2026-11-29 23:39:06.003512' && RUN_DONE.at === '2026-11-29 23:39',
-  '夹具自检: 入队时刻 / 这次任务开始时间');
-/** 一个别的编号 / 开始时间的已结束任务(日志等内容照 RUN_DONE 或 RUN_FAIL) */
-const job = (id, status, started) => Object.assign(clone(status === 'done' ? RUN_DONE : RUN_FAIL), {id, status, at: started.slice(0, 16), started});
+/** 带上「这一次入队的任务现在的状态」(接口在 ?seq= 时多回的那一项) */
+const withTicket = (o, state) => Object.assign(o, {ticket: state});
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));          // 测试自己的真实等待(页面脚本看到的是手动定时器, 见 open)
 async function until(cond, what, ms, tick) {                      // 等条件成立(最多 ms 毫秒), 不成立就带着说明失败;
@@ -73,13 +72,14 @@ async function until(cond, what, ms, tick) {                      // 等条件�
     await sleep(2);
   }
 }
-// 沙箱里的时钟: 页面认任务只拿服务器的钟给的两个时间比(入队时刻、任务开始时间)。原先拿浏览器的钟去比 — 和服务器的钟
-// 差几十秒、正好跨过整分钟就会漏认这次的任务。所以这里让 Date 一碰就报错: 页面脚本只要再用到它, 用例立刻失败
-function NoClock() { throw new Error('页面脚本不该看浏览器的钟(认任务要拿服务器给的时间比)'); }
+// 沙箱里的时钟: 页面认任务只靠服务端给的入队序号, 不和任何钟打交道。原先拿浏览器的钟去比 — 和服务器的钟差几十秒、
+// 正好跨过整分钟就会漏认这次的任务。所以这里让 Date 一碰就报错: 页面脚本只要再用到它, 用例立刻失败
+function NoClock() { throw new Error('页面脚本不该看浏览器的钟(认任务只靠入队序号)'); }
 NoClock.now = NoClock;
 
 /** 打开页面: stats 依次是每次 /news/stats 返回的结果(对象, 或返回对象的函数, 或 Error; 最后一个一直重复);
- *  post 是 POST /news/fetch 的返回(对象或 Error); poll 是每次 /admin/api/jobpoll 的返回(同上, 最后一个一直重复)。
+ *  函数替身拿到这次查询带的入队序号(没带时是 null)。post 是 POST /news/fetch 的返回(对象或 Error);
+ *  poll 是每次 /admin/api/jobpoll 的返回(对象、函数或 Error; 最后一个一直重复)。
  * 沙箱里的定时器是手动的: 页面脚本 setTimeout(fn, ms) 只是把 fn 排进队列(并记下它要求的毫秒数), P.fire() 才执行 —
  * 所以等待的节奏(每次要求等几毫秒)和「最多等多少次」都是可以数的, 不会因为定时器立即到期而空转。
  * withPoll: 把页面里真实的 poll()(任务中心的轮询)也装进沙箱: 它依赖的常量和函数在这里是替身, loadDatasets 被调到会记进 hooks。
@@ -88,21 +88,25 @@ NoClock.now = NoClock;
 function open(o) {
   o = Object.assign({stats: [], post: OK, poll: [], withPoll: false}, o);
   const els = {}, calls = [], hooks = [], delays = [], timers = new Map();
+  const STATS = '/admin/api/macro/news/stats';
   let n = 0, np = 0, pending = 0, tid = 0;
   const $ = id => els[id] || (els[id] = {id, textContent: '', _html: '', disabled: false, onclick: null,
                                         style: {}, scrollTop: 0, scrollHeight: 0,
                                         get innerHTML() { return this._html; }, set innerHTML(v) { this._html = String(v); }});
   const api = async (url, opts) => {
-    calls.push({url, method: (opts && opts.method) || 'GET', body: opts && opts.body});
+    url = String(url);
+    const [base, query] = url.split('?');
+    calls.push({url, base, seq: query ? Number(query.replace(/^\D+/, '')) : null, method: (opts && opts.method) || 'GET',
+                body: opts && opts.body});
     if (url === '/admin/api/jobpoll') {
       const j = o.poll[Math.min(np++, o.poll.length - 1)];
       return clone(typeof j === 'function' ? j() : j);
     }
-    if (url === '/admin/api/macro/news/stats') {
+    if (base === STATS) {
       pending++;
       try {
         const s = o.stats[Math.min(n++, o.stats.length - 1)];
-        const v = typeof s === 'function' ? s() : s;       // 替身可以每次现算
+        const v = typeof s === 'function' ? s(calls[calls.length - 1].seq) : s;   // 替身可以每次现算, 能看到这次带的序号
         if (v instanceof Error) throw v;                  // 这次查询出错(直接给 Error, 或者函数返回 Error)
         return clone(v);                                   // 先判 Error 再拷贝: JSON 拷贝会把 Error 变成空对象
       } finally { pending--; }
@@ -141,29 +145,35 @@ function open(o) {
     delays.push(...due.map(t => t.ms));
     due.forEach(t => t.fn());
   };
-  const nStats = () => calls.filter(c => c.url.endsWith('/news/stats')).length;
+  const nStats = () => P.calls.filter(isStats).length;
   const idle = () => until(() => pending === 0, '接口调用都结束');
   const settle = async () => { for (let i = 0; i < 20; i++) await sleep(2); await idle(); };
-  return {els, calls, nStats, settle, fire, hooks, delays: () => delays.slice(),
-          until: (cond, what, ms) => until(cond, what, ms, fire),
-          click: () => (els.btnNewsInc.disabled ? 'disabled' : els.btnNewsInc.onclick()),
-          G: e => vm.runInContext(e, ctx)};
+  const P = {els, calls, nStats, settle, fire, hooks, delays: () => delays.slice(),
+             until: (cond, what, ms) => until(cond, what, ms, fire),
+             click: () => (els.btnNewsInc.disabled ? 'disabled' : els.btnNewsInc.onclick()),
+             G: e => vm.runInContext(e, ctx)};
+  return P;
 }
 
-const isStats = c => c.url.endsWith('/news/stats');
-const isPost = c => c.url.endsWith('/news/fetch');
+const STATS = '/admin/api/macro/news/stats';
+const isStats = c => c.base === STATS;
+const isPost = c => c.url === '/admin/api/macro/news/fetch';
 /** 入队请求在调用记录里的位置, 以及它前 / 后各有几次状态查询 */
 function aroundPost(P) {
   const i = P.calls.findIndex(isPost);
   assert(i > 0, '没有发出入队请求');
-  return {i, pre: P.calls.slice(0, i).filter(isStats).length, post: P.calls.slice(i + 1).filter(isStats).length};
+  return {i, pre: P.calls.slice(0, i).filter(isStats).length, after: P.calls.slice(i + 1).filter(isStats)};
 }
 const card = P => P.els.newsDetail.innerHTML;
 const msg = P => P.els.newsMsg.textContent;
 const QUEUED = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+const BEHIND = '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒';
+const PULLING = '⏳ 正在拉取, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
 const WAITING = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
 const GAVE_UP = '⏳ 还在排队或运行; 结束后点页面上的「刷新」';
 const DONE = '✓ 拉取完成, 数字已刷新', FAILED = '✗ 这次拉取没有全部成功, 原因见下面';
+const LOST = '✗ 这次入队的任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
+const NO_SEQ = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
 
 let n = 0, bad = 0;
 const out = [];
@@ -189,8 +199,7 @@ function test(name, fn) { out.push((async () => {
 
   test('「最近拉取」和「最近入库」是两件事: 拉取成功但一行都没新增时, 前者走、后者不动(原来只显示后者, 看起来像没拉)', async () => {
     const Q = open({stats: [{total: 5, last_pull: '2026-12-01 10:30:00', last_fetch: '2026-11-29 23:39:24', sources: [],
-                            last_run: {id: 580, status: 'done', rc: 0, at: '2026-12-01 10:30', started: '2026-12-01 10:30:12.000000',
-                                       duration: 9.1,
+                            last_run: {id: 580, status: 'done', rc: 0, at: '2026-12-01 10:30', duration: 9.1,
                                        detail: ['东财快讯: +0 行 · 至 2026-12-01 01:52:21', '增量拉取完成: 共新增 0 行']}}]});
     await Q.settle();
     assert(Q.els.newsLast.textContent === '最近拉取: 12-01 10:30 · 最近入库: 11-29 23:39\n上次增量 12-01 10:30 · 成功(9 秒)\n'
@@ -215,26 +224,45 @@ function test(name, fn) { out.push((async () => {
     assert(card(Q) === 'x_flash: <b>3</b>条/2日(--~--)', card(Q));
   });
 
-  test('点「增量拉取」: 立刻发出入队请求(不用先等任何查询); 任务没结束之前卡片上的数字一个都不变', async () => {
-    const P = open({stats: [BEFORE(), RUNNING()]});
+  test('点「增量拉取」: 立刻发出入队请求(不用先等任何查询); 之后每次查状态都带着入队序号; 任务没结束之前卡片上的数字一个都不变', async () => {
+    const flag = {done: false};
+    const P = open({stats: [BEFORE(), seq => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
     const before = card(P);
     await P.click();
     await P.until(() => P.nStats() >= 4, '查询过几次状态');       // 入队之后每 2 秒查了 3 次, 任务都还在跑
     assert(card(P) === before, '任务没结束就刷新了卡片');
     assert(P.els.newsStat.textContent === `共 ${total(SRC)} 条` && P.els.btnNewsInc.disabled === true);
-    assert(msg(P) === QUEUED, msg(P));
+    assert(msg(P) === PULLING, msg(P));
     const a = aroundPost(P);
     assert(P.calls[a.i].method === 'POST' && JSON.parse(P.calls[a.i].body).mode === 'incremental', '入队请求的参数');
     assert(a.pre === 1, `入队之前只有页面加载那 1 次查询(点击即入队), 实际 ${a.pre} 次`);
-    assert(a.post === 3, `入队之后每 2 秒查一次, 这时查了 3 次, 实际 ${a.post} 次`);
+    assert(a.after.length === 3, `入队之后每 2 秒查一次, 这时查了 3 次, 实际 ${a.after.length} 次`);
+    assert(a.after.every(c => c.url === `${STATS}?seq=573`), '查状态时带着入队序号');
     assert(P.calls.slice(a.i + 1, a.i + 4).some(c => c.url === 'poll'), '任务中心要立刻刷新一次');
     assert(P.nStats() < 20, '等的时候不该空转');
   });
 
+  test('排在别的任务后面 / 轮到它了: 按钮旁如实说(更新链要跑几十分钟的时候, 不该一直写着「一般 20 ~ 30 秒」)', async () => {
+    const st = {t: 'queued'};
+    const P = open({stats: [BEFORE(), () => withTicket(st.t === 'done' ? AFTER() : BEFORE(), st.t)]});
+    await P.settle();
+    const before = card(P);
+    await P.click();
+    assert(msg(P) === QUEUED, msg(P));
+    await P.until(() => P.nStats() >= 3, '查询过几次状态');
+    assert(msg(P) === BEHIND && card(P) === before && P.els.btnNewsInc.disabled === true, msg(P));
+    st.t = 'running';
+    await P.until(() => P.nStats() >= 4, '查询过几次状态');
+    assert(msg(P) === PULLING && card(P) === before, msg(P));
+    st.t = 'done';
+    await P.until(() => msg(P) === DONE, '任务结束后的结论', 8000);
+    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
   test('任务结束: 这时才刷新卡片, 数字换成接口给的, 按钮旁写「✓ 拉取完成」', async () => {
     const flag = {done: false};
-    const P = open({stats: [BEFORE(), () => (flag.done ? AFTER() : RUNNING())]});
+    const P = open({stats: [BEFORE(), () => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
     const before = card(P);
     await P.click();
@@ -255,14 +283,14 @@ function test(name, fn) { out.push((async () => {
     assert(P.nStats() === n1, '结束后不再查询');
   });
 
-  test('任务失败: 按钮旁写「✗」, 上次增量的那一块照常显示失败的原因', async () => {
-    const P = open({stats: [BEFORE(), Object.assign(AFTER(), {last_run: RUN_FAIL})]});
+  test('任务失败(入队后 1 秒内就失败了也算): 第一次查询就显示「✗」, 上次增量的那一块照常显示失败的原因', async () => {
+    const P = open({stats: [BEFORE(), withTicket(FAILED_RUN(), 'fail')]});
     await P.settle();
     await P.click();
     await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '失败的结论', 8000);
     assert(msg(P) === FAILED && P.els.btnNewsInc.disabled === false, msg(P));
     assert(P.els.newsLast.textContent.endsWith('\n' + RUN_FAIL.detail.join('\n')), P.els.newsLast.textContent);
-    assert(P.nStats() === 2, `加载 1 次 + 入队后第 1 次查询就看到失败 = 2 次, 实际 ${P.nStats()} 次`);
+    assert(P.nStats() === 2, `加载 1 次 + 入队后第 1 次查询 = 2 次, 实际 ${P.nStats()} 次`);
   });
 
   test('同一个任务正在跑时再点(服务端拒收入队): 先留下服务端的话, 读一次确认它在跑, 等它跑完再刷新', async () => {
@@ -276,10 +304,25 @@ function test(name, fn) { out.push((async () => {
     await P.settle();
     assert(msg(P) === WAITING && P.nStats() === 2, `读一次(页面加载 1 + 这次 1 = 2 次, 实际 ${P.nStats()} 次)后说明在等谁: ${msg(P)}`);
     await P.until(() => P.nStats() >= 3, '查询过几次状态');
+    assert(P.calls.slice(1).filter(isStats).every(c => c.seq === null), '等别人的任务时不带序号(看的是最新的那一个任务)');
     assert(card(P) === before && P.els.btnNewsInc.disabled === true, '还在跑: 不刷新、按钮不放开');
     flag.done = true;
     await P.until(() => msg(P) === DONE, '跑完后的结论', 8000);
     assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
+  test('被拒时等的那个任务以失败告终: 显示「✗」, 原因照常写在下面', async () => {
+    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'),
+                    stats: [RUNNING(), RUNNING(), FAILED_RUN()]});     // 加载 / 入队被拒后读的那一次: 在跑; 第一次查询: 已经失败
+    await P.settle();
+    await P.click();
+    await P.settle();
+    assert(msg(P) === WAITING, msg(P));
+    await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+    assert(msg(P) === FAILED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources) && P.els.newsLast.textContent.endsWith('\n' + RUN_FAIL.detail.join('\n')),
+      P.els.newsLast.textContent);
+    assert(P.nStats() === 3, `加载 1 + 读一次 + 每 2 秒查一次查到它结束(第 1 次就是失败) = 3 次, 实际 ${P.nStats()} 次`);
   });
 
   test('任务中心的轮询(页面里真实的 poll 函数): 看到任务从「运行中」变成空闲时刷新这张卡 — 走一遍真实路径, 不只是查模板里有没有那一行', async () => {
@@ -316,6 +359,17 @@ function test(name, fn) { out.push((async () => {
     assert(card(P) === shown(SRC) && P.delays().length === 0, '不排任何等待');
   });
 
+  test('入队被拒(队列满了)、上一次增量是失败态: 没有正在跑的任务, 一样不等', async () => {
+    const last = Object.assign(BEFORE(), {last_run: clone(RUN_FAIL)});
+    const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [last, last]});
+    await P.settle();
+    await P.click();
+    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 8000);
+    await P.settle();
+    assert(msg(P) === '任务队列已满(20), 请稍后再试', msg(P));
+    assert(P.nStats() === 2 && P.delays().length === 0, `读一次就停: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
+  });
+
   test('入队被拒、状态又读不到: 留下原因, 不一直等', async () => {
     const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [BEFORE(), E]});
     await P.settle();
@@ -349,7 +403,7 @@ function test(name, fn) { out.push((async () => {
 
   test('等的时候接口出错几次: 不中断, 接着等', async () => {
     let k = 0;
-    const P = open({stats: [BEFORE(), () => { k++; return k <= 3 ? E : AFTER(); }]});
+    const P = open({stats: [BEFORE(), () => { k++; return k <= 3 ? E : withTicket(AFTER(), 'done'); }]});
     await P.settle();
     await P.click();                                   // 入队之后第 1 ~ 3 次查询出错, 第 4 次拿到结果
     await P.until(() => msg(P) === DONE, '任务结束后的结论', 8000);
@@ -359,7 +413,7 @@ function test(name, fn) { out.push((async () => {
   });
 
   test('等了很久也没结束(上限 15 分钟): 提示还在排队或运行, 按钮放开', async () => {
-    const P = open({stats: [BEFORE(), RUNNING()]});
+    const P = open({stats: [BEFORE(), withTicket(BEFORE(), 'queued')]});
     await P.settle();
     await P.click();
     await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 30000);
@@ -368,65 +422,45 @@ function test(name, fn) { out.push((async () => {
     assert(P.delays().length === 450 && P.delays().every(ms => ms === 2000), '每次都要求等 2 秒, 一共 450 次(= 15 分钟)');
   });
 
-  test('跑完的还是点击之前那个旧任务(比如服务重启把任务弄丢了): 不当成这次的结果', async () => {
-    const P = open({stats: [BEFORE(), BEFORE()]});
+  test('状态里最新的那个任务是以前跑完的(比如别的标签页刚点过), 我这次入队的还在排队: 不当成这次的结果', async () => {
+    const other = Object.assign(AFTER(), {last_run: Object.assign(clone(RUN_DONE), {id: 570})});   // 别人那一次已经跑完
+    const flag = {done: false};
+    const P = open({stats: [BEFORE(), () => withTicket(flag.done ? AFTER() : other, flag.done ? 'done' : 'queued')]});
     await P.settle();
+    const before = card(P);
     await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 30000);
-    assert(msg(P) === GAVE_UP, msg(P));
-    assert(card(P) === shown(SRC), '卡片不能被旧任务刷新');
-  });
-
-  test('入队成功, 这次的任务在下一次查询之前就已经结束了(断网时每一路都秒失败): 照样认得出它, 立刻显示 ✗ — 不干等 15 分钟', async () => {
-    const fast = job(570, 'fail', '2026-11-29 23:39:05.981330');                 // 入队(23:39:05.412770)后半秒就失败了
-    assert(fast.at === OK.at.slice(0, 16) && fast.started >= OK.at, '夹具自检: 和入队在同一秒, 但在入队之后');
-    const P = open({stats: [BEFORE(), Object.assign(AFTER(), {last_run: fast})]});
-    await P.settle();
-    await P.click();
-    await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '这次的结果', 8000);
-    assert(msg(P) === FAILED, '秒失败的任务也是这次的结果: ' + msg(P));
-    assert(P.els.btnNewsInc.disabled === false && card(P) === shown(AFTER().sources));
-    assert(P.nStats() === 2, `加载 1 次 + 入队后第 1 次查询 = 2 次, 实际 ${P.nStats()} 次`);
-  });
-
-  test('入队之前刚跑完的那个任务(和入队在同一秒、开始时间只早 1 微秒; 页面是在它运行中打开的): 不当成这次的结果 — 认任务不靠浏览器自己的钟', async () => {
-    const other = job(570, 'done', '2026-11-29 23:39:05.412769');                 // 比入队时刻早 1 微秒, 入队之前就跑完了
-    assert(other.at === RUN_DONE.at && other.started < OK.at, '夹具自检: 只看分钟 / 秒的话它和这次的任务分不开');
-    const flag = {done: false};                      // done 之前: 读到的最新任务是它(这次的 572 还排在别的任务后面)
-    const P = open({stats: [Object.assign(BEFORE(), {last_run: Object.assign(clone(other), {status: 'running', rc: null, duration: null, detail: []})}),
-                            () => Object.assign(flag.done ? AFTER() : BEFORE(), {last_run: flag.done ? clone(RUN_DONE) : other})]});
-    await P.settle();
-    assert(P.els.newsLast.textContent.includes('上次增量 11-29 23:39 · 运行中'), '页面是在它运行中打开的: ' + P.els.newsLast.textContent);
-    await P.click();
-    await P.until(() => P.nStats() >= 5 || msg(P) !== QUEUED, '查询过几次状态, 或者提前结束了');
-    assert(msg(P) === QUEUED, '它跑完了, 但不是这次的结果: ' + msg(P));
-    assert(card(P) === shown(SRC) && P.els.btnNewsInc.disabled === true, '卡片不能换成它跑完时的样子');
+    await P.until(() => P.nStats() >= 5 || msg(P) === GAVE_UP, '查询过几次状态');
+    assert(msg(P) === BEHIND, '别人那一次跑完了, 但不是这次的结果: ' + msg(P));
+    assert(card(P) === before && P.els.btnNewsInc.disabled === true, '卡片不能换成别人那一次跑完时的样子');
     flag.done = true;
     await P.until(() => msg(P) === DONE, '这次的结果', 8000);
     assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
   });
 
-  test('边界: 开始时间和入队时刻分毫不差的任务 → 认(只早 1 微秒的不认, 见上一条)', async () => {
-    const P = open({stats: [BEFORE(), Object.assign(AFTER(), {last_run: job(572, 'done', OK.at)})]});
+  test('服务重启过(排队的任务是内存里的, 丢了): 下一次查询就如实说「没有跑」, 请再点一次 — 不干等 15 分钟', async () => {
+    const P = open({stats: [BEFORE(), withTicket(BEFORE(), null)]});
     await P.settle();
+    const before = card(P);
     await P.click();
-    await P.until(() => msg(P) === DONE || P.els.btnNewsInc.disabled === false, '这次的结果', 8000);
-    assert(msg(P) === DONE && P.els.btnNewsInc.disabled === false, msg(P));
-    assert(card(P) === shown(AFTER().sources) && P.nStats() === 2, P.nStats());
+    await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '这次的结论', 8000);
+    assert(msg(P) === LOST, msg(P));
+    assert(P.els.btnNewsInc.disabled === false && card(P) === before, '按钮放开, 卡片不动');
+    assert(P.nStats() === 2 && P.delays().join() === '2000', `只查了一次: 查询 ${P.nStats()} 次, 定时器 ${P.delays().join()}`);
   });
 
-  test('入队接口没带入队时刻(不该发生的事): 什么都比不上, 一个以前的任务都不认 — 宁可等到超时(初值要是空串, 任何时间都 >= 它)', async () => {
-    const P = open({post: {ok: true, msg: '已加入队列'}, stats: [BEFORE(), BEFORE()]});
+  test('入队接口没回序号(页面是新模板、服务进程还是旧代码的时候): 认不出这一次的任务, 不等, 如实说', async () => {
+    const P = open({post: {ok: true, msg: '已加入队列'}, stats: [BEFORE()]});
     await P.settle();
     await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 30000);
-    assert(msg(P) === GAVE_UP, msg(P));
-    assert(card(P) === shown(SRC) && P.nStats() === 451, '不认任何任务, 等满 15 分钟: ' + card(P));
+    await P.settle();
+    assert(msg(P) === NO_SEQ, msg(P));
+    assert(P.nStats() === 1 && P.delays().length === 0, `不排任何等待: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
+    assert(P.els.btnNewsInc.disabled === false, '按钮要放开');
   });
 
   test('连点两下: 按钮在入队之前就禁用, 只入队一次、只有一轮等待', async () => {
     const flag = {done: false};
-    const P = open({stats: [BEFORE(), () => (flag.done ? AFTER() : RUNNING())]});
+    const P = open({stats: [BEFORE(), () => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
     const first = P.click();                           // 不等第一下入队完就点第二下
     const second = P.click();
@@ -442,14 +476,18 @@ function test(name, fn) { out.push((async () => {
     assert(P.calls.filter(isPost).length === 2 && P.nStats() === 5, `第二轮: 入队 1 次 + 查询 1 次, 共 ${P.nStats()} 次查询`);
   });
 
-  test('来源名、任务日志里的标签只当文字显示, 不会被当成 HTML', async () => {
+  test('来源名、日期、任务日志里的标签只当文字显示, 不会被当成 HTML', async () => {
     const s = clone(SRC);
     s[1].name = '<img src=x onerror=alert(1)>';
+    s[2].first = '<img src=x onerror=alert(2)>';                 // 日期来自库里每行的发布时间: 官方宏观那一路没有校验过格式
+    s[3].last = '<script>alert(3)</script>';
     const run = Object.assign({}, RUN_DONE, {detail: ['<b>伪粗体</b> & <script>alert(1)</script>']});
     const P = open({stats: [Object.assign(BEFORE(), {sources: s, last_run: run})]});
     await P.settle();
     assert(card(P).includes('&lt;img src=x onerror=alert(1)&gt;: <b>7907</b>条'));
-    assert(!card(P).includes('<img'), card(P));
+    assert(card(P).includes('条/24日(&lt;img src=x onerror=alert(2)&gt;~2026-11-29)'), card(P));
+    assert(card(P).includes('条/24日(2026-11-03~&lt;script&gt;alert(3)&lt;/script&gt;)'), card(P));
+    assert(!/<(img|script)/.test(card(P)), card(P));
     assert(P.els.newsLast.textContent.endsWith('\n<b>伪粗体</b> & <script>alert(1)</script>'));
     assert(/\$\('newsLast'\)\.textContent = last;/.test(js), '上次的任务日志要用 textContent 写');
   });
@@ -458,9 +496,10 @@ function test(name, fn) { out.push((async () => {
     let running = true;
     const flag = {done: false};
     const poll = () => ({scheduler: '运行中', queued: 0, recent: [],
-                         running: running ? {kind: 'news_inc', target: '宏观新闻·增量', at: '11-29 23:39:06', log: '[t] 开始', progress: null}
+                         running: running ? {kind: 'news_inc', target: '宏观新闻·增量', at: '11-29 23:39', log: '[t] 开始', progress: null}
                                           : null});
-    const P = open({withPoll: true, poll: [poll], stats: [BEFORE(), () => (flag.done ? AFTER() : RUNNING())]});
+    const P = open({withPoll: true, poll: [poll],
+                    stats: [BEFORE(), () => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
     await P.click(); await P.settle();                 // 入队成功后 poll(true) 查了第一轮(任务在跑): 它不读新闻卡
     assert(P.nStats() === 1 && msg(P) === QUEUED, `入队之前之后都不多读: 页面加载那 1 次, 实际 ${P.nStats()} 次`);

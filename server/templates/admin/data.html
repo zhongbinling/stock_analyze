@@ -796,7 +796,7 @@ function newsRender(d) {
   const r = d.last_run;
   $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
   $('newsDetail').innerHTML = srcs.length
-    ? srcs.map(v => `${esc(v.name || v.code)}: <b>${v.rows}</b>条/${v.days}日(${v.first || '--'}~${v.last || '--'})`).join(' · ')
+    ? srcs.map(v => `${esc(v.name || v.code)}: <b>${v.rows}</b>条/${v.days}日(${esc(v.first || '--')}~${esc(v.last || '--')})`).join(' · ')
     : '--';
   // 「最近拉取」是上一次拉取走完的时刻(拉了但没有新行也会走), 「最近入库」是上一次有新行入库的时刻: 两个都给出来,
   // 才分得清「没拉」「拉了但没有新行」「页面没刷新」— 只显示后者的话, 全是 +0 行的一次成功拉取看起来就像没拉
@@ -816,17 +816,19 @@ async function loadNewsStat() {
   catch (e) { $('newsStat').textContent = e.message; }
 }
 const newsSleep = ms => new Promise(r => setTimeout(r, ms));
-// 等这次点击对应的那一个任务结束。哪一个才是「这一次的」: 入队接口回一个入队时刻(服务器的钟, 带微秒), 任务都是入队
-// 之后才开始的, 它的开始时间(last_run.started)也是服务器的钟 — 所以「开始时间不早于入队时刻的最新的那一个已结束任务」
-// 就是它。
-//   · 不拿浏览器的钟去比: 和服务器的钟差几十秒、正好跨过整分钟就会漏认, 同一分钟里点击之前跑的那个任务反倒会认错;
-//   · 不靠页面自己记的任务编号: 页面在任务运行中打开、或者加载时接口出过错, 记下的就不可靠;
-//   · 这次的任务要是很快就结束了(断网时每一路都秒失败), 第一次查询时它已经结束 — 按时间照样认得出它。
+// 等这次点击对应的那一个任务结束。哪一个才是「这一次的」: 入队接口回一个入队序号(这一个进程发给这一次入队的), 之后
+// 每次查状态都带着它, 接口回「这一个任务现在的状态」(排队中 / 在跑 / 成功 / 失败 / 空 = 既不在排队也没跑过 —
+// 多半是服务重启过, 排队的任务是内存里的)。靠它认: 不靠页面记的任务编号(页面在任务运行中打开、或者加载时接口
+// 出过错, 记下的就不可靠), 也不拿钟去比(浏览器的钟和服务器的钟有偏差、系统时钟被调整, 都会认错)。
 // posted = 入队成功。没入上队时原因已经显示在按钮旁(click 的 catch 里): 只有「同一个任务正在运行」才值得接着等 —
 // 接口给的本来就是编号最大的那一个任务, 正在跑的只能是它, 等它结束就行。
-async function newsWait(posted, since) {
+async function newsWait(posted, seq) {
   try {
     if (posted) {
+      if (seq === undefined) {          // 接口没回序号(页面是新模板、服务进程还是旧代码的时候会这样): 认不出这一次的任务, 不等
+        $('newsMsg').textContent = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
+        return;
+      }
       $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
     } else {
       let d = null;
@@ -840,10 +842,26 @@ async function newsWait(posted, since) {
     for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
       await newsSleep(2000);
       let d;
-      try { d = await api('/admin/api/macro/news/stats'); }
+      try { d = await api('/admin/api/macro/news/stats' + (posted ? `?seq=${seq}` : '')); }
       catch (e) { continue; }                        // 这一轮没取到, 下一轮再看
+      if (posted) {
+        const t = d.ticket;
+        if (t === 'queued' || t === 'running') {     // 还没完: 按钮旁如实说是排在别的任务后面, 还是已经在拉
+          const hint = t === 'queued' ? '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒'
+                                      : '⏳ 正在拉取, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+          if ($('newsMsg').textContent !== hint) $('newsMsg').textContent = hint;
+          continue;
+        }
+        if (t !== 'done' && t !== 'fail') {          // 这个序号既不在排队也没跑过: 多半是服务重启过, 排队的任务丢了
+          $('newsMsg').textContent = '✗ 这次入队的任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
+          return;
+        }
+        newsRender(d);
+        $('newsMsg').textContent = t === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
+        return;
+      }
       const r = d.last_run;
-      if (r && r.status !== 'running' && (!posted || r.started >= since)) {
+      if (r && r.status !== 'running') {             // 被拒时等的那个正在跑的任务结束了
         newsRender(d);
         $('newsMsg').textContent = r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
         return;
@@ -856,18 +874,16 @@ async function newsWait(posted, since) {
 }
 $('btnNewsInc').onclick = async () => {
   $('btnNewsInc').disabled = true;                  // 先禁用再入队: 连点两下也只入队一次、只有一轮等待
-  // since: 入队时刻(接口给的, 带微秒)。接口没给的话就什么都比不上 — 宁可等到超时, 也不能把以前的任务当成这次的结果
-  // (初值不能是空串: 任何时间都 >= '')
-  let posted = false, since;
+  let posted = false, seq;                          // seq: 入队序号(接口给的)。接口没回的话认不出这一次的任务, 不等
   try {
     // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
     const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
       body: JSON.stringify({mode: 'incremental'})});
     posted = true;
-    since = r.at;
+    seq = r.seq;
     poll(true);                          // 任务中心即时可见
   } catch (e) { $('newsMsg').textContent = e.message; }   // 没入上队: 原因立刻显示, 不先说「已入队」
-  newsWait(posted, since);                // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
+  newsWait(posted, seq);                  // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
 };
 $('btnNewsBackfill').onclick = async () => {
   if (!confirm('全史回补(2018起, 海量日较慢, 异步入队)?')) return;
