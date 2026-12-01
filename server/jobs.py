@@ -245,8 +245,9 @@ def _seq_of(t):
 def ticket(t):
     """入队凭据(本进程的标识-入队序号, enqueue 交给调用方的那个)→ 它那个任务现在的状态:
     "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 / "unrecorded" 跑完了但收尾没能记进任务表 /
-    None = 这个任务在本进程里没跑成(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
-    起跑了但任务表里的行没建成、或者任务体还没轮到执行库就出错了, 也是 None; 不是本进程发的凭据同样不认)。
+    None = 这个任务在本进程里没跑成、任务表里也没有它的记录(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
+    起跑了但任务表里的行没建成, 也是 None; 不是本进程发的凭据同样不认)。
+    任务表里有它的记录、只是任务体还没轮到执行库就出错了的: 那一行照常记成「失败」(日志里有经过), 回 "fail"。
     给页面认「哪一个任务才是我这次入队的」用 — 入队接口把凭据回给页面, 页面查状态时带上它。
     靠它而不是靠时间或页面记的编号: 凭据是这一个进程发给这一次入队的, 不会认错。
     先看登记簿里是不是还排着队, 再看登记: 工作线程是先登记「起跑了」、再去改登记簿的 —
@@ -409,8 +410,8 @@ def _execute(item):
                   status="running", started_at=_now())
         db.session.add(job)
         db.session.commit()
+        jid = job.id                                    # 任务表里这一行的编号: 不论带不带凭据都要记(后面「有没有这一行可收尾」看它)
         if seq is not None:
-            jid = job.id
             _seq_jobs[seq] = jid
         append(f"[{utcnow_str()}] 开始: {item['kind']} {item['target'] or ''}")
         ran = True                                # 任务体开始执行了: 之后收尾要是没能记进任务表, 和「没跑成」是两回事
@@ -425,13 +426,10 @@ def _execute(item):
         _set_log_state(item["kind"], item["target"], "running", "done")   # 必终结: 去重死锁防线(纯内存操作不炸)
     if seq is not None and _seq_jobs.get(seq) is None:   # 起跑了但任务行没建成(库出错): 不能让页面一直以为它在跑
         _seq_jobs[seq] = -1
-    if job is not None:
+    if jid is not None:                                   # 任务表里有这一行才收尾 — 建行的提交就失败了的话没有那一行可写
         try:
-            job.rc = rc
-            job.status = "done" if rc == 0 else "fail"
-            job.duration_s = round(time.time() - t0, 1)
-            job.finished_at = _now()
-            append(f"[{utcnow_str()}] 结束: {'成功' if rc == 0 else '失败'} ({job.duration_s}s)")
+            dur = _stamp_tail(job, rc, t0)
+            append(f"[{utcnow_str()}] 结束: {'成功' if rc == 0 else '失败'} ({dur}s)")
             db.session.commit()
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
@@ -440,8 +438,18 @@ def _execute(item):
                     if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
                         _note_unrecorded(seq, jid)
                     _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成
-        if item["kind"] == "update":
-            _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
+    if job is not None and item["kind"] == "update":
+        _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
+
+
+def _stamp_tail(job, rc, t0):
+    """把任务的结果记到任务表里那一行上(只改对象上的字段, 不提交) → 用时(秒)。
+    第一次收尾和失败后的重记都走它: 两处各写一遍的话, 往后加一个只在收尾时写的字段就会漏掉一边"""
+    job.rc = rc
+    job.status = "done" if rc == 0 else "fail"
+    job.duration_s = round(time.time() - t0, 1)
+    job.finished_at = _now()
+    return job.duration_s
 
 
 def _close_row_again(job, item, lines, rc, t0):
@@ -452,10 +460,7 @@ def _close_row_again(job, item, lines, rc, t0):
     try:
         db.session.rollback()                             # 失败的提交会让会话停在「要回滚」的状态: 先清掉
         time.sleep(_TAIL_RETRY_WAIT)
-        job.rc = rc
-        job.status = "done" if rc == 0 else "fail"
-        job.duration_s = round(time.time() - t0, 1)
-        job.finished_at = _now()
+        _stamp_tail(job, rc, t0)
         job.log = "\n".join(lines)                        # 「结束」那一行第一次就已经追加进 lines 了
         db.session.commit()
         print(f"[jobs] ✓ 任务收尾第二次才记进去({item['kind']}/{item['target']})")

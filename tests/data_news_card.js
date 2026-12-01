@@ -458,6 +458,17 @@ function test(name, fn) { out.push((async () => {
     assert(Q.els.newsLast.textContent.endsWith('上次增量 11-29 23:39 · 运行中'), JSON.stringify(Q.els.newsLast.textContent));
   });
 
+  test('入队被拒(说是在运行), 可读到时它刚好「跑完了却没收进任务表」: 这就是要等的结果, 立刻如实说 — 不能当成「以前那条旧记录」白等 15 分钟', async () => {
+    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
+    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'), stats: [BEFORE(), Object.assign(AFTER(), {last_run: stuck})]});
+    await P.settle();
+    await P.click();
+    await P.until(() => msg(P) === UNRECORDED || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+    assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources) && P.nStats() === 3 && P.delays().join() === '2000',
+      `第一次查询就收尾: 查询 ${P.nStats()} 次, 定时器 ${P.delays().join()}`);
+  });
+
   test('入队被拒(同一个任务排在队列里), 而状态里最新的那一条是以前「跑完了却没收进任务表」的记录: 不拿它交差, 等排队的那一个跑完', async () => {
     const stuck = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
     const flag = {done: false};

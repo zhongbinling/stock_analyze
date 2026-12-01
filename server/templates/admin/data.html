@@ -825,7 +825,7 @@ const newsSleep = ms => new Promise(r => setTimeout(r, ms));
 // 出过错, 记下的就不可靠), 也不拿钟去比(浏览器的钟和服务器的钟有偏差、系统时钟被调整, 都会认错)。
 // posted = 入队成功。没入上队时原因已经显示在按钮旁(click 的 catch 里): 只有「同一个任务正在运行」才值得接着等 —
 // 接口给的本来就是编号最大的那一个任务, 正在跑的只能是它, 等它结束就行。
-async function newsWait(posted, seq) {
+async function newsWait(posted, seq, wasRunning) {
   try {
     let waitMin = 0;                     // 入队被拒时: 要等的任务编号不小于它(见下面)
     if (posted) {
@@ -841,9 +841,10 @@ async function newsWait(posted, seq) {
       if (d) newsRender(d);                           // 顺手把卡片换成现在的样子(拒我的那个任务可能刚好已经跑完)
       const r = d && d.last_run;
       if (!r || r.status !== 'running') return;       // 没有正在跑的同类任务(队列满了, 或者它刚好已经跑完): 不等
-      // 最新的一条要是以前「跑完了却没收进任务表」的(任务表里停在「运行中」): 拒我的那一个只是排在队列里、还没起跑,
-      // 要等的是比它新的那一个 — 不然第一下查询就会拿这条旧记录交差
-      waitMin = r.unrecorded ? r.id + 1 : r.id;
+      // 最新的一条要是以前「跑完了却没收进任务表」的(任务表里停在「运行中」), 而拒我的那一个只是排在队列里、还没起跑
+      // (wasRunning 为假): 要等的是比它新的那一个 — 不然第一下查询就会拿这条旧记录交差。
+      // 拒我的那一个当时正在跑的(wasRunning 为真): 它就是最新的一条, 跑完了没收尾也是它的结果, 不用等更新的
+      waitMin = r.unrecorded && !wasRunning ? r.id + 1 : r.id;
       $('newsMsg').textContent = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
     }
     for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
@@ -887,16 +888,16 @@ async function newsWait(posted, seq) {
 }
 $('btnNewsInc').onclick = async () => {
   $('btnNewsInc').disabled = true;                  // 先禁用再入队: 连点两下也只入队一次、只有一轮等待
-  let posted = false, seq;                          // seq: 入队凭据(接口给的, 页面原样带回)。接口没回的话认不出这一次的任务, 不等
-  try {
+  let posted = false, seq, wasRunning = false;      // seq: 入队凭据(接口给的, 页面原样带回)。接口没回的话认不出这一次的任务, 不等
+  try {                                             // wasRunning: 入队被拒时, 拒我的那一个当时正在跑(服务端的话里没有「排队中」)
     // D1-31: 入队执行(曾同步 — 含限频重试+三路快讯+渐进回补10日, 分钟级阻塞)
     const r = await api('/admin/api/macro/news/fetch', {method: 'POST',
       body: JSON.stringify({mode: 'incremental'})});
     posted = true;
     seq = r.seq;
     poll(true);                          // 任务中心即时可见
-  } catch (e) { $('newsMsg').textContent = e.message; }   // 没入上队: 原因立刻显示, 不先说「已入队」
-  newsWait(posted, seq);                  // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
+  } catch (e) { $('newsMsg').textContent = e.message; wasRunning = !/排队中/.test(e.message); }   // 没入上队: 原因立刻显示, 不先说「已入队」
+  newsWait(posted, seq, wasRunning);      // 按钮旁的提示和恢复按钮都由它负责(因为同一个任务正在跑而被拒: 也等它结束)
 };
 $('btnNewsBackfill').onclick = async () => {
   if (!confirm('全史回补(2018起, 海量日较慢, 异步入队)?')) return;

@@ -111,6 +111,7 @@ def test_execute_entry_finalized_on_crash(server_app, monkeypatch):
     登记簿条目仍必终结且异常不外泄杀worker; 去重不死锁"""
     from server import db as sdb
     from server import jobs as J
+    monkeypatch.setattr(J, "_TAIL_RETRY_WAIT", 0)     # 收尾失败后隔一下再重记: 用例里不等(真实值是 1 秒)
     J._queue_log.clear()
     while not J._q.empty():
         J._q.get_nowait()

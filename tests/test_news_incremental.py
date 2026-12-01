@@ -997,11 +997,16 @@ def test_ticket_of_a_job(server_app, monkeypatch, capsys):
             budget["left"] -= 1
             real_commit(self)
         J.enqueue("news_inc", fn2, target=f"没跑成{allow_first}", seq_out=out_n)
+        capsys.readouterr()                            # 只看这一次执行打印的
         with monkeypatch.context() as m:
             m.setattr(Session, "commit", commit2)
             run()
+        out_log = capsys.readouterr().out
         assert seen2 == [], "任务体不该被执行"
         assert J.ticket(out_n[0]) is None, f"任务体没跑(建行的提交{'成功' if allow_first else '失败'}): 要说没跑成, 不能说成跑完了"
+        assert "第二次才记进去" not in out_log, "任务体没跑成: 服务日志不能报告「第二次才记进去」"
+        assert ("任务收尾落库失败" in out_log) is allow_first, (
+            "任务表的行就没建起来时没有那一行可收尾: 不该去碰收尾 — 更不能重记一遍什么都没写、却说记进去了")
 
     # 真的库被占着(另一个写入方拿着 app.db 的写锁): 收尾那一次提交是真的失败, 会话停在「要回滚」的状态。
     # 上面那几段用替身在提交之前就抛了异常、会话还是好的, 测不到这一点 — 这时候去读任务对象的属性会抛
@@ -1021,31 +1026,48 @@ def test_ticket_of_a_job(server_app, monkeypatch, capsys):
             _db.session.execute(_text("PRAGMA busy_timeout=200"))   # 收尾的提交等 0.2 秒就放弃(默认要等 5 秒)
             J._execute(J._q.get_nowait())
 
+    def release(holder):                                # 放开占着写锁的连接(没占上 / 已经放开过也不要紧)
+        if holder:
+            holder[0].close()
+
     locked, sink = [], []
     J.enqueue("news_inc", held_fn(sink), target="宏观新闻·增量", seq_out=locked)
-    run_busy()                                        # 不抛: 抛了的话异常会冲出 _execute, 什么都登记不上
-    with server_app["app"].app_context():
-        stuck = Job.query.order_by(Job.id.desc()).first()
-    assert stuck.status == "running", f"前提: 一直占着, 那一行停在「运行中」(实际 {stuck.status})"
-    recorded = J.unrecorded_ids()                      # 前面替身演的那一个已经在里面了
-    assert J.ticket(locked[0]) == "unrecorded" and J.unrecorded_ids() == recorded | {stuck.id}, "真的库被占着: 也要说得出「跑完了只是没收尾」"
-    assert "第二次还是没记进去" in capsys.readouterr().out
-    sink[0].close()
+    recorded = J.unrecorded_ids()                      # 先记下登记里已经有的(前面替身演的那一个), 再执行
+    capsys.readouterr()                                # 只看这一次执行打印的
+    try:
+        run_busy()                                    # 不抛: 抛了的话异常会冲出 _execute, 什么都登记不上
+        with server_app["app"].app_context():
+            stuck = Job.query.order_by(Job.id.desc()).first()
+        assert stuck.status == "running", f"前提: 一直占着, 那一行停在「运行中」(实际 {stuck.status})"
+        assert J.ticket(locked[0]) == "unrecorded" and J.unrecorded_ids() == recorded | {stuck.id}, "真的库被占着: 也要说得出「跑完了只是没收尾」"
+        assert stuck.id not in recorded and "第二次还是没记进去" in capsys.readouterr().out
+    finally:
+        release(sink)                                 # 断言没过也要放开: 不然占着写锁的连接会拖累后面的用例
     # 只占一小会儿(库被占着多半是转瞬的事): 第一次提交失败了, 回滚之后重记的那一次成功 → 任务表里的那一行正常关掉,
     # 任务中心不会因为它一直显示「运行中」。写锁在「重记之前的那一下等待」被调用时才放开 — 不靠定时器掐时间,
     # 所以第一次提交一定是失败了的(第一版用定时器 0.3 秒放开、指望第一次提交 0.2 秒先超时: 两个时间靠得太近, 30 次里 7 次锁先放开)
     retried, sink2 = [], []
     J.enqueue("news_inc", held_fn(sink2), target="宏观新闻·增量", seq_out=retried)
-    with monkeypatch.context() as m:
-        def release_then_go(seconds):                  # _close_row_again 在回滚之后、重记之前调的就是 time.sleep
-            sink2[0].close()
-        m.setattr(J.time, "sleep", release_then_go)
-        run_busy()
-    with server_app["app"].app_context():
-        closed = Job.query.order_by(Job.id.desc()).first()
-        assert (closed.status, closed.finished_at is not None, "结束: 成功" in closed.log) == ("done", True, True), closed.log
-        assert J.ticket(retried[0]) == "done" and J.unrecorded_ids() == recorded | {stuck.id}   # 重记成功的不再算「没收尾」
-    assert "任务收尾第二次才记进去" in capsys.readouterr().out, "前提: 第一次真的失败了, 是重记的那一次成功的"
+    capsys.readouterr()
+    try:
+        with monkeypatch.context() as m:
+            released = []
+
+            def release_then_go(seconds):              # _close_row_again 在回滚之后、重记之前调的就是 time.sleep
+                if not released:                       # 这个替换是全局的 time.sleep: 写锁只放一次
+                    released.append(1)
+                    release(sink2)
+            m.setattr(J.time, "sleep", release_then_go)
+            run_busy()
+        with server_app["app"].app_context():
+            closed = Job.query.order_by(Job.id.desc()).first()
+            assert (closed.status, closed.finished_at is not None, "结束: 成功" in closed.log) == ("done", True, True), closed.log
+            assert J.ticket(retried[0]) == "done" and J.unrecorded_ids() == recorded | {stuck.id}   # 重记成功的不再算「没收尾」
+        out_log = capsys.readouterr().out
+        assert "任务收尾第二次才记进去" in out_log, "前提: 第一次真的失败了, 是重记的那一次成功的"
+        assert "第二次还是没记进去" not in out_log, out_log
+    finally:
+        release(sink2)
 
     # 请求线程查状态的两步之间, 工作线程恰好把这个任务从排队改成在跑(先登记「起跑了」, 再改登记簿): 不能回成「没跑」
     out4 = []
@@ -1081,6 +1103,18 @@ def test_ticket_of_a_job(server_app, monkeypatch, capsys):
     for i in range(105):
         J._note_unrecorded(i, i)
     assert len(J._unrecorded) == 100 and 0 not in J._unrecorded and 104 in J._unrecorded
+    J._unrecorded.clear()
+    J._seq_jobs.clear()
+    # 不带凭据的普通任务(定时 / 手动的更新、补全都是这样): 收尾照常。第九轮的修复曾把「建行后记编号」写进了
+    # 「带凭据才记」的分支里 — 不带凭据的任务从此永远不收尾, 任务表里的行永远停在「运行中」; 变异验证只跑了几个文件、
+    # 没覆盖到, 是全套里一个旧的用例(tests/test_d110_u.py)抓到的。离出事的地方最近也钉一条
+    while not J._q.empty():                                        # 上面 FlipOnScan 那一个只入队没执行: 先清掉
+        J._q.get_nowait()
+    J.enqueue("repair", lambda append: 0, target="不带凭据")
+    run()
+    with server_app["app"].app_context():
+        plain = Job.query.filter_by(target="不带凭据").one()
+        assert (plain.status, plain.finished_at is not None, "结束: 成功" in plain.log) == ("done", True, True), plain.status
     J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
     J._seq_jobs.clear()
     J._unrecorded.clear()
@@ -1253,4 +1287,4 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
     # 条数写死(不是只卡下限): 删掉用例时这里先发现
-    assert n == 28 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    assert n == 29 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
