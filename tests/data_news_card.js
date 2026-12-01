@@ -11,7 +11,8 @@
 //     服务重启把排队的任务弄丢了, 下一次查询就如实说; 排在别的任务后面时按钮旁也如实说;
 //   · 页面不和任何钟打交道: 沙箱里的 Date 一碰就报错(见 open), 所以这里每一条用例都在验这一点;
 //   · 接口没回序号(页面是新模板、服务进程还是旧代码): 认不出这一次的任务, 不等, 如实说;
-//   · 入队被拒(同一个任务正在跑): 等它跑完再刷新; 别的拒绝原因留在按钮旁, 不一直等。
+//   · 入队被拒(同一个任务正在跑或排在队列里, 另一个标签页点的): 服务端把那一个任务的凭据放在 409 的响应里, 页面拿着它
+//     走同一条路 — 等它跑完再刷新, 不拿任务表里的记录去推断哪一个是它; 别的拒绝原因(队列满了)留在按钮旁, 不一直等。
 // 由 tests/test_news_incremental.py 调用; 断言失败退出码 1。
 'use strict';
 const assert = require('assert');
@@ -48,19 +49,21 @@ const RUN_DONE = {id: 572, status: 'done', rc: 0, at: '2026-11-29 23:39', durati
 const RUN_FAIL = {id: 573, status: 'fail', rc: 1, at: '2026-11-30 02:26', duration: 28.3, detail: [
   '官方宏观: 近 3 日 +4 行 · 至 2026-11-30', '✗ 同花顺快讯: 没取到 — RuntimeError: 连接超时',
   '增量拉取完成, 但有来源没取到: 同花顺快讯(见上)']};
-const live = (running = false, queued = false) => ({running, queued});   // 接口给的 live: 这一类任务此刻在服务端内存里正在跑 / 排着队
 const BEFORE = () => ({total: total(SRC), last_pull: '2026-11-29 02:15:45', last_fetch: '2026-11-29 02:15:28',
-                      sources: clone(SRC), last_run: clone(PREV_RUN), live: live()});
+                      sources: clone(SRC), last_run: clone(PREV_RUN)});
 const RUNNING = () => Object.assign(BEFORE(), {last_run: {id: 572, status: 'running', rc: null, at: RUN_DONE.at,
-                                                          duration: null, detail: []}, live: live(true)});
+                                                          duration: null, detail: []}});
 const AFTER = () => {
   const s = clone(SRC);
   Object.assign(s[1], {rows: 8075, days: 28}); Object.assign(s[0], {rows: 66349, days: 112, last: '2026-11-29'});
   Object.assign(s[2], {rows: 1006}); Object.assign(s[3], {rows: 604, days: 25, last: '2026-11-29'});
-  return {total: total(s), last_pull: '2026-11-29 23:39:52', last_fetch: '2026-11-29 23:39:24', sources: s, last_run: clone(RUN_DONE), live: live()};
+  return {total: total(s), last_pull: '2026-11-29 23:39:52', last_fetch: '2026-11-29 23:39:24', sources: s, last_run: clone(RUN_DONE)};
 };
 const FAILED_RUN = () => Object.assign(AFTER(), {last_run: clone(RUN_FAIL)});
 const OK = {ok: true, msg: '已加入队列 — 进度与结果见任务中心', seq: '3f9a1b0c-573'};   // 入队接口的返回: seq = 凭据(服务进程的标识-入队序号)
+const OTHER = '3f9a1b0c-571';                            // 另一个标签页那一次入队拿到的凭据: 入队被拒时服务端在 409 的响应里带回来
+/** 入队被拒: HTTP 409。因为同一个任务已经在排队 / 在跑而被拒时, 响应体里有那一个任务的凭据(没给 seq = 别的拒绝, 或者服务进程还是旧代码) */
+const reject = (m, seq) => Object.assign(new Error(m), {body: seq === undefined ? {ok: false, msg: m} : {ok: false, msg: m, seq}});
 const E = new Error('HTTP 502');                       // 一次出错的查询
 /** 带上「这一次入队的任务现在的状态」(接口在 ?seq= 时多回的那一项) */
 const withTicket = (o, state) => Object.assign(o, {ticket: state});
@@ -172,9 +175,11 @@ const QUEUED = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会�
 const BEHIND = '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒';
 const PULLING = '⏳ 正在拉取, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
 const WAITING = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
+const QUEUED_WAIT = '⏳ 同一个任务排在队列里; 轮到它跑完后这里的数字会自动刷新';
 const GAVE_UP = '⏳ 还在排队或运行; 结束后点页面上的「刷新」';
 const DONE = '✓ 拉取完成, 数字已刷新', FAILED = '✗ 这次拉取没有全部成功, 原因见下面';
 const LOST = '✗ 这次入队的任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
+const LOST_OTHER = '✗ 那个任务没有跑(多半是服务重启过) — 请再点一次「增量拉取」';
 const UNRECORDED = '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状';
 const NO_SEQ = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
 
@@ -296,36 +301,211 @@ function test(name, fn) { out.push((async () => {
     assert(P.nStats() === 2, `加载 1 次 + 入队后第 1 次查询 = 2 次, 实际 ${P.nStats()} 次`);
   });
 
-  test('同一个任务正在跑时再点(服务端拒收入队): 先留下服务端的话, 读一次确认它在跑, 等它跑完再刷新', async () => {
+  // ── 入队被拒: 因为同一个任务已经在排队 / 在跑(另一个标签页点的)。服务端把这个任务的凭据放在 409 的响应里, 页面拿着它等那一个任务 ──
+  test('同一个任务正在跑时再点(服务端拒收入队): 409 的响应里带着拒我的那一个任务的凭据, 拿着它等那一个任务跑完再刷新', async () => {
     const flag = {done: false};
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'),
-                    stats: [BEFORE(), () => (flag.done ? AFTER() : RUNNING())]});
+    const P = open({post: reject('同任务正在运行中, 已忽略重复入队', OTHER),
+                    stats: [BEFORE(), () => withTicket(flag.done ? AFTER() : RUNNING(), flag.done ? 'done' : 'running')]});
     await P.settle();
     const before = card(P);
     await P.click();
-    assert(msg(P) === '同任务正在运行中, 已忽略重复入队', '入队一失败就显示服务端的话: ' + msg(P));
     await P.settle();
-    assert(msg(P) === WAITING && P.nStats() === 2, `读一次(页面加载 1 + 这次 1 = 2 次, 实际 ${P.nStats()} 次)后说明在等谁: ${msg(P)}`);
-    await P.until(() => P.nStats() >= 3, '查询过几次状态');
-    assert(P.calls.slice(1).filter(isStats).every(c => c.seq === null), '等别人的任务时不带序号(看的是最新的那一个任务)');
-    assert(card(P) === before && P.els.btnNewsInc.disabled === true, '还在跑: 不刷新、按钮不放开');
+    assert(msg(P) === WAITING && P.nStats() === 2, `入队被拒后第一次查询不等 2 秒(页面加载 1 + 这次 1 = 2 次, 实际 ${P.nStats()} 次): ${msg(P)}`);
+    assert(P.calls.filter(isStats)[1].url === `${STATS}?seq=${OTHER}`, '被拒后第一次查状态带着的是拒我的那一个任务的凭据: ' + P.calls.filter(isStats)[1].url);
+    assert(P.delays().length === 0 && P.els.btnNewsInc.disabled === true, '第一次查完: 一个在等的定时器, 按钮没放开');
+    await P.until(() => P.nStats() >= 4, '查询过几次状态');
+    assert(msg(P) === WAITING && card(P) === before && P.els.btnNewsInc.disabled === true, '还在跑: 不刷新、按钮不放开');
+    assert(P.calls.slice(1).filter(isStats).every(c => c.url === `${STATS}?seq=${OTHER}`), '每次查状态都带着它, 原样不动');
+    assert(P.delays().join() === '2000,2000', `之后每 2 秒一次(到这里定时查询了 2 次, 第 3 次还在等): ${P.delays().join()}`);
     flag.done = true;
     await P.until(() => msg(P) === DONE, '跑完后的结论', 8000);
     assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
   });
 
+  test('被拒是因为同一个任务排在队列里(任务表里最新的一条还是以前正常跑完的): 不拿那条旧记录交差, 等排队的那一个; 提示按实况从「排在队列里」换成「正在运行」', async () => {
+    const st = {t: 'queued'};
+    const P = open({post: reject('同任务正在排队中, 已忽略重复入队', OTHER),
+                    stats: [BEFORE(), () => withTicket(st.t === 'done' ? AFTER() : BEFORE(), st.t)]});   // 排队 / 在跑的时候, 状态里最新的一条仍是上一次正常跑完的 569
+    await P.settle();
+    const before = card(P);
+    await P.click();
+    await P.settle();
+    assert(msg(P) === QUEUED_WAIT && card(P) === before && P.els.btnNewsInc.disabled === true, msg(P));
+    await P.until(() => P.nStats() >= 4, '查询过几次状态');
+    assert(msg(P) === QUEUED_WAIT && P.els.btnNewsInc.disabled === true, '排队的那一个还没轮到: 不能拿上一次的结果交差: ' + msg(P));
+    assert(card(P) === before, '数字还是旧的, 不能显示成「已刷新」');
+    st.t = 'running';
+    await P.until(() => msg(P) === WAITING, '轮到它跑了', 8000);
+    assert(card(P) === before && P.els.btnNewsInc.disabled === true, '轮到它跑了: 提示跟着换成「正在运行」, 数字还不动: ' + msg(P));
+    st.t = 'done';
+    await P.until(() => msg(P) === DONE, '排队的那一个跑完', 8000);
+    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
+  test('被拒(同一个任务排在队列里), 而任务表里最新的一条是以前「跑完了却没收进任务表」的记录: 不拿它交差, 等排队的那一个', async () => {
+    const stale = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
+    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};   // 排队的那一个自己的那一行
+    const st = {t: 'queued'};
+    const base = () => Object.assign(BEFORE(), {last_run: stale});
+    const P = open({post: reject('同任务正在排队中, 已忽略重复入队', OTHER),
+                    stats: [base(), () => withTicket(st.t === 'unrecorded' ? Object.assign(AFTER(), {last_run: stuck}) : base(), st.t)]});
+    await P.settle();
+    assert(P.els.newsLast.textContent.endsWith('上次增量 11-29 02:15 · 已结束(结果没记进任务表)'), JSON.stringify(P.els.newsLast.textContent));   // 页面加载时: 那条旧记录如实写成「已结束」
+    const last0 = P.els.newsLast.textContent;
+    await P.click();
+    await P.settle();
+    assert(msg(P) === QUEUED_WAIT && P.els.btnNewsInc.disabled === true, msg(P));
+    await P.until(() => P.nStats() >= 4, '查询过几次状态');
+    assert(msg(P) === QUEUED_WAIT && P.els.newsLast.textContent === last0, '排队的那一个还没轮到: 不能拿以前那条没收尾的记录交差: ' + msg(P));
+    st.t = 'unrecorded';                              // 轮到它了, 跑完了却也没收进任务表
+    await P.until(() => msg(P) === UNRECORDED || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+    assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources), '卡片要是库里的现状');
+    assert(P.els.newsLast.textContent.endsWith('上次增量 11-29 23:39 · 已结束(结果没记进任务表)'),
+      JSON.stringify(P.els.newsLast.textContent));
+  });
+
+  test('任务表里一行都没有的时候被拒(第一个增量任务排在队列里): 也等它跑完', async () => {
+    const st = {t: 'queued'};
+    const none = {total: 0, last_pull: null, last_fetch: null, sources: [], last_run: null};
+    const P = open({post: reject('同任务正在排队中, 已忽略重复入队', OTHER), stats: [none, () => withTicket(st.t === 'done' ? AFTER() : none, st.t)]});
+    await P.settle();
+    await P.click();
+    await P.settle();
+    assert(msg(P) === QUEUED_WAIT && P.els.btnNewsInc.disabled === true, msg(P));
+    st.t = 'running';
+    await P.until(() => msg(P) === WAITING, '轮到它跑了', 8000);
+    st.t = 'done';
+    await P.until(() => msg(P) === DONE, '排队的那一个跑完', 8000);
+    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
   test('被拒时等的那个任务以失败告终: 显示「✗」, 原因照常写在下面', async () => {
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'),
-                    stats: [RUNNING(), RUNNING(), FAILED_RUN()]});     // 加载 / 入队被拒后读的那一次: 在跑; 第一次查询: 已经失败
+    const P = open({post: reject('同任务正在运行中, 已忽略重复入队', OTHER), stats: [BEFORE(), withTicket(FAILED_RUN(), 'fail')]});
+    await P.settle();
+    await P.click();
+    await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+    await P.settle();
+    assert(msg(P) === FAILED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources) && P.els.newsLast.textContent.endsWith('\n' + RUN_FAIL.detail.join('\n')),
+      P.els.newsLast.textContent);
+    assert(P.nStats() === 2 && P.delays().length === 0, `加载 1 + 被拒后第 1 次查询(不等 2 秒)= 2 次, 实际 ${P.nStats()} 次; 定时器 ${P.delays().length} 个`);
+  });
+
+  test('入队被拒(同一个任务正在跑), 等到最后它「跑完了但没收进任务表」: 也如实说, 卡片写「已结束」', async () => {
+    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
+    const flag = {done: false};
+    const P = open({post: reject('同任务正在运行中, 已忽略重复入队', OTHER),
+                    stats: [BEFORE(), () => withTicket(flag.done ? Object.assign(AFTER(), {last_run: stuck}) : RUNNING(), flag.done ? 'unrecorded' : 'running')]});
     await P.settle();
     await P.click();
     await P.settle();
     assert(msg(P) === WAITING, msg(P));
+    await P.until(() => P.nStats() >= 3, '查询过几次状态');
+    flag.done = true;
+    await P.until(() => msg(P) === UNRECORDED || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+    assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
+    assert(card(P) === shown(AFTER().sources), '卡片要是库里的现状');
+    assert(P.els.newsLast.textContent.endsWith('\n上次增量 11-29 23:39 · 已结束(结果没记进任务表)'),
+      JSON.stringify(P.els.newsLast.textContent));
+  });
+
+  test('被拒(说是在跑), 可第一次查到的时候它已经跑完了(没收进任务表的也算): 第一次查询就给出结论, 不白等', async () => {
+    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
+    for (const [d, m] of [[withTicket(AFTER(), 'done'), DONE], [withTicket(Object.assign(AFTER(), {last_run: stuck}), 'unrecorded'), UNRECORDED]]) {
+      const P = open({post: reject('同任务正在运行中, 已忽略重复入队', OTHER), stats: [BEFORE(), d]});
+      await P.settle();
+      assert(card(P) === shown(SRC));
+      await P.click();
+      await P.until(() => msg(P) === m || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
+      await P.settle();
+      assert(msg(P) === m && P.els.btnNewsInc.disabled === false, msg(P));
+      assert(P.nStats() === 2 && P.delays().length === 0, `只查一次, 不排等待: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
+      assert(card(P) === shown(AFTER().sources) && P.els.newsStat.textContent === `共 ${total(AFTER().sources)} 条`, '卡片要是读到的这一份');
+    }
+  });
+
+  test('被拒之后那个任务没有跑成(服务重启把排队的任务弄丢了 / 起跑了但任务表里的行没建成): 第一次查询就如实说, 请再点一次 — 不干等 15 分钟', async () => {
+    const P = open({post: reject('同任务正在排队中, 已忽略重复入队', OTHER), stats: [BEFORE(), withTicket(BEFORE(), null)]});
+    await P.settle();
+    const before = card(P);
+    await P.click();
     await P.until(() => msg(P).startsWith('✗') || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
-    assert(msg(P) === FAILED && P.els.btnNewsInc.disabled === false, msg(P));
-    assert(card(P) === shown(AFTER().sources) && P.els.newsLast.textContent.endsWith('\n' + RUN_FAIL.detail.join('\n')),
-      P.els.newsLast.textContent);
-    assert(P.nStats() === 3, `加载 1 + 读一次 + 每 2 秒查一次查到它结束(第 1 次就是失败) = 3 次, 实际 ${P.nStats()} 次`);
+    assert(msg(P) === LOST_OTHER, msg(P));
+    assert(P.els.btnNewsInc.disabled === false && card(P) === before, '按钮放开, 卡片不动');
+    assert(P.nStats() === 2 && P.delays().length === 0, `只查了一次: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
+  });
+
+  test('页面自己的 api()(这张卡以外的脚本, 上面的沙箱里是替身): 出错时除了服务端那句说明, 把响应体也带给调用方 — 入队被拒时那一个任务的凭据就在里面', async () => {
+    const apiSource = text => {                              // 从模板里切出 api() 的源码: 到第一个顶格的右花括号为止(函数体里的都有缩进)
+      const i1 = text.indexOf('async function api(url, opts = {}) {');
+      const close = text.slice(i1).search(/\r?\n\}\r?\n/);
+      assert(i1 > 0 && close > 0, '模板里找不到 api()');
+      return text.slice(i1, i1 + close + 3);
+    };
+    let reply;
+    const open = text => {                                   // 只把它依赖的两样东西换成替身: CSRF 令牌和 fetch
+      const ctx = vm.createContext({CSRF: 'csrf-token', fetch: async () => ({ok: reply.status < 400, status: reply.status,
+        json: async () => { if (reply.body instanceof Error) throw reply.body; return reply.body; }})});
+      vm.runInContext(apiSource(text) + '\nglobalThis.__api = api;', ctx);
+      return ctx.__api;
+    };
+    // 仓库开着 autocrlf: 新检出的工作区是 CRLF — 换行是哪一种都要切得出来、跑得一样
+    for (const text of [html, html.replace(/\r?\n/g, '\r\n')]) {
+      const api = open(text);
+      reply = {status: 200, body: {ok: true, x: 1}};
+      assert(JSON.stringify(await api('/x')) === '{"ok":true,"x":1}', '成功时原样返回响应体');
+      reply = {status: 409, body: {ok: false, msg: '同任务正在排队中, 已忽略重复入队', seq: OTHER}};
+      await assert.rejects(api('/admin/api/macro/news/fetch', {method: 'POST', body: '{}'}),
+        e => e.message === '同任务正在排队中, 已忽略重复入队' && e.body && e.body.seq === OTHER,
+        '入队被拒: 抛出的错要带着服务端的那句话和响应体(里面有拒我的那一个任务的凭据)');
+      for (const body of [new SyntaxError('not json'), null]) {      // 响应体不是 JSON(网关的出错页之类), 或者就是 null
+        reply = {status: 502, body};
+        await assert.rejects(api('/x'),
+          e => e.message === 'HTTP 502' && e.body && typeof e.body === 'object' && e.body.seq === undefined,
+          `没有说明时显示 HTTP 状态码, 响应体当空的(响应体 ${body === null ? '是 null' : '不是 JSON'})`);
+      }
+    }
+  });
+
+  test('入队被拒、响应里没有可等的任务(队列满了; 或者服务进程还是旧代码、409 里不带凭据): 把原因留在按钮旁, 不查状态、不一直等', async () => {
+    for (const post of [new Error('任务队列已满(20), 请稍后再试'), reject('同任务正在运行中, 已忽略重复入队', undefined),
+                        Object.assign(new Error('HTTP 502'), {body: {}})]) {
+      const P = open({post, stats: [BEFORE()]});
+      await P.settle();
+      assert(await P.click() !== 'disabled');
+      assert(msg(P) === post.message, '入队一失败就显示服务端的话: ' + msg(P));
+      await P.settle();
+      assert(msg(P) === post.message && P.els.btnNewsInc.disabled === false, msg(P));
+      assert(P.nStats() === 1 && P.delays().length === 0, `不查状态、不排任何等待: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
+      assert(card(P) === shown(SRC), '卡片不动');
+    }
+  });
+
+  test('被拒后等的时候接口出错几次: 不中断, 接着等; 查不到它的状态时按钮旁留着的是服务端拒的话, 不能说成「已入队」', async () => {
+    let k = 0;
+    const P = open({post: reject('同任务正在运行中, 已忽略重复入队', OTHER),
+                    stats: [BEFORE(), () => { k++; return k <= 3 ? E : withTicket(AFTER(), 'done'); }]});
+    await P.settle();
+    await P.click();                                   // 被拒后第 1 ~ 3 次查询出错, 第 4 次拿到结果
+    await P.until(() => P.nStats() >= 4 || P.els.btnNewsInc.disabled === false, '出错的几次查询');
+    assert(msg(P) === '同任务正在运行中, 已忽略重复入队' && P.els.btnNewsInc.disabled === true,
+      '这次点击是被拒的, 按钮旁不能说成「已入队」: ' + msg(P));
+    await P.until(() => msg(P) === DONE, '它的结论', 8000);
+    assert(k === 4 && P.nStats() === 5, `加载 1 + 出错 3 次 + 第 4 次拿到结果 = 5 次, 实际 ${P.nStats()} 次(被拒后 ${k} 次)`);
+    assert(P.delays().join() === '2000,2000,2000', P.delays().join());
+    assert(P.els.newsStat.textContent === `共 ${total(AFTER().sources)} 条`);
+  });
+
+  test('被拒后等了很久那个任务也没结束(上限 15 分钟): 提示还在排队或运行, 按钮放开', async () => {
+    const P = open({post: reject('同任务正在排队中, 已忽略重复入队', OTHER), stats: [BEFORE(), withTicket(BEFORE(), 'queued')]});
+    await P.settle();
+    await P.click();
+    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 30000);
+    assert(msg(P) === GAVE_UP, msg(P));
+    // 被拒后第一次查询不等: 定时器比入队成功那条路少一个(入队成功: 页面加载 1 + 450 个定时器 = 451 次查询、450 个定时器)
+    assert(P.nStats() === 451 && P.delays().length === 449, `页面加载 1 次 + 最多 450 次 = 451 次, 实际 ${P.nStats()} 次; 定时器 ${P.delays().length} 个`);
+    assert(P.delays().every(ms => ms === 2000), '每次都要求等 2 秒');
   });
 
   test('任务中心的轮询(页面里真实的 poll 函数): 看到任务从「运行中」变成空闲时刷新这张卡 — 走一遍真实路径, 不只是查模板里有没有那一行', async () => {
@@ -349,59 +529,6 @@ function test(name, fn) { out.push((async () => {
     assert(P.nStats() === 2 && P.hooks.length === 1);
     // 轮询节奏: 第 2、3 轮(任务在跑 / 刚结束那一轮)之后隔 2.5 秒, 空闲之后隔 15 秒
     assert(P.delays().join() === '2500,2500,15000,15000', P.delays().join());
-  });
-
-  test('入队被拒、也没有正在跑的同类任务(队列满了): 读一次状态确认, 把原因留在按钮旁, 不一直等', async () => {
-    const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [BEFORE()]});
-    await P.settle();
-    await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 8000);
-    await P.settle();
-    assert(msg(P) === '任务队列已满(20), 请稍后再试', msg(P));
-    assert(P.nStats() === 2, `页面加载一次 + 入队之后读一次: 共 2 次查询, 实际 ${P.nStats()} 次`);
-    assert(card(P) === shown(SRC) && P.delays().length === 0, '不排任何等待');
-  });
-
-  test('入队被拒(队列满了)、上一次增量是失败态: 没有正在跑的任务, 一样不等', async () => {
-    const last = Object.assign(BEFORE(), {last_run: clone(RUN_FAIL)});
-    const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [last, last]});
-    await P.settle();
-    await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 8000);
-    await P.settle();
-    assert(msg(P) === '任务队列已满(20), 请稍后再试', msg(P));
-    assert(P.nStats() === 2 && P.delays().length === 0, `读一次就停: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
-  });
-
-  test('入队被拒、状态又读不到: 留下原因, 不一直等', async () => {
-    const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [BEFORE(), E]});
-    await P.settle();
-    await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 8000);
-    await P.settle();
-    assert(msg(P) === '任务队列已满(20), 请稍后再试', msg(P));
-    assert(P.nStats() === 2 && P.delays().length === 0, `读一次, 读不到就算了: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
-  });
-
-  test('入队被拒(说是在运行), 可读到的时候它已经跑完了(或只是排在队列里): 不等, 卡片换成现在的样子', async () => {
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'), stats: [BEFORE(), AFTER()]});
-    await P.settle();
-    assert(card(P) === shown(SRC));
-    await P.click();
-    await P.until(() => P.els.btnNewsInc.disabled === false, '等待结束', 8000);
-    await P.settle();
-    assert(P.nStats() === 2 && P.delays().length === 0, `只读一次, 不排等待: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
-    assert(card(P) === shown(AFTER().sources) && P.els.newsStat.textContent === `共 ${total(AFTER().sources)} 条`, '卡片要是读到的这一份');
-    assert(msg(P) === '同任务正在运行中, 已忽略重复入队', msg(P));
-  });
-
-  test('入队被拒: 原因立刻显示在按钮旁(不先说「已入队」)', async () => {
-    const P = open({post: new Error('任务队列已满(20), 请稍后再试'), stats: [BEFORE()]});
-    await P.settle();
-    assert(await P.click() !== 'disabled');
-    assert(msg(P) === '任务队列已满(20), 请稍后再试', '入队一失败就显示原因: ' + msg(P));
-    await P.settle();
-    assert(msg(P) === '任务队列已满(20), 请稍后再试' && P.els.btnNewsInc.disabled === false);
   });
 
   test('等的时候接口出错几次: 不中断, 接着等', async () => {
@@ -459,65 +586,6 @@ function test(name, fn) { out.push((async () => {
     assert(Q.els.newsLast.textContent.endsWith('上次增量 11-29 23:39 · 运行中'), JSON.stringify(Q.els.newsLast.textContent));
   });
 
-  test('入队被拒(说是在运行), 可读到时它已经跑完了却没收进任务表(内存里已经没有在跑的): 不等, 服务端的话留在按钮旁, 卡片写「已结束」', async () => {
-    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'), stats: [BEFORE(), Object.assign(AFTER(), {last_run: stuck})]});
-    await P.settle();
-    await P.click();
-    await P.settle();
-    assert(msg(P) === '同任务正在运行中, 已忽略重复入队' && P.els.btnNewsInc.disabled === false, msg(P));
-    assert(P.nStats() === 2 && P.delays().length === 0, `只读一次, 不排等待: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
-    assert(card(P) === shown(AFTER().sources), '卡片要是读到的这一份');
-    assert(P.els.newsLast.textContent.endsWith('\n上次增量 11-29 23:39 · 已结束(结果没记进任务表)'),
-      JSON.stringify(P.els.newsLast.textContent));
-  });
-
-  test('拒我的那一个刚起跑、任务表里还没有它的行, 而最新的一条是以前没收尾的记录: 不拿它交差, 等正在跑的那一个跑完', async () => {
-    const stale = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
-    const flag = {done: false};
-    const notYet = () => Object.assign(BEFORE(), {last_run: stale, live: live(true)});   // 正在跑的那个还没建行: 最新的一条仍是旧的
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'), stats: [BEFORE(), notYet, notYet, () => (flag.done ? AFTER() : RUNNING())]});
-    await P.settle();
-    await P.click();
-    await P.settle();
-    assert(msg(P) === WAITING, msg(P));
-    await P.until(() => P.nStats() >= 4 || msg(P) !== WAITING, '查询过几次状态');
-    assert(msg(P) === WAITING && P.els.btnNewsInc.disabled === true, '正在跑的那一个还没完: 不能拿以前那条没收尾的记录交差: ' + msg(P));
-    assert(card(P) === shown(SRC), '卡片不能换成旧记录那时的样子');
-    flag.done = true;
-    await P.until(() => msg(P) === DONE, '正在跑的那一个跑完', 8000);
-    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
-  });
-
-  test('入队被拒(同一个任务排在队列里), 而状态里最新的那一条是以前「跑完了却没收进任务表」的记录: 不拿它交差, 等排队的那一个跑完', async () => {
-    const stuck = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
-    const flag = {done: false};
-    const P = open({post: new Error('同任务正在排队中, 已忽略重复入队'),
-                    stats: [Object.assign(BEFORE(), {last_run: stuck}),
-                            () => Object.assign(flag.done ? AFTER() : BEFORE(), {last_run: flag.done ? clone(RUN_DONE) : stuck},
-                                                {live: live(false, true)})]});
-    await P.settle();
-    await P.click();
-    await P.settle();
-    assert(msg(P) === WAITING, msg(P));
-    await P.until(() => P.nStats() >= 4 || msg(P) !== WAITING, '查询过几次状态');
-    assert(msg(P) === WAITING && P.els.btnNewsInc.disabled === true, '排队的那一个还没跑: 不能拿以前那条没收尾的记录交差: ' + msg(P));
-    flag.done = true;
-    await P.until(() => msg(P) === DONE, '排队的那一个跑完', 8000);
-    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
-  });
-
-  test('入队被拒是因为队列满了, 而最新的一条是以前没收尾的记录: 真实的原因不能被盖掉, 也不等(不靠正则去猜服务端那句话)', async () => {
-    const stuck = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
-    const P = open({post: new Error('任务队列已满(20), 请稍后再试'),
-                    stats: [Object.assign(BEFORE(), {last_run: stuck}), Object.assign(BEFORE(), {last_run: stuck})]});
-    await P.settle();
-    await P.click();
-    await P.settle();
-    assert(msg(P) === '任务队列已满(20), 请稍后再试' && P.els.btnNewsInc.disabled === false, msg(P));
-    assert(P.nStats() === 2 && P.delays().length === 0, `读一次就停: 查询 ${P.nStats()} 次, 定时器 ${P.delays().length} 个`);
-  });
-
   test('页面重新打开 / 点「刷新」(都走 loadNewsStat): 那一行同样写「已结束(结果没记进任务表)」, 不能又变回「运行中」', async () => {
     const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
     const P = open({stats: [Object.assign(AFTER(), {last_run: stuck})]});
@@ -530,21 +598,6 @@ function test(name, fn) { out.push((async () => {
     await Q.G('loadNewsStat()'); await Q.settle();               // 页面「刷新」按钮、任务中心的轮询走的就是它
     assert(Q.els.newsLast.textContent.endsWith('\n上次增量 11-29 23:39 · 已结束(结果没记进任务表)'),
       JSON.stringify(Q.els.newsLast.textContent));
-  });
-
-  test('入队被拒(同一个任务正在跑), 等到最后它「跑完了但没收进任务表」: 也如实说, 卡片写「已结束」', async () => {
-    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
-    const P = open({post: new Error('同任务正在运行中, 已忽略重复入队'),
-                    stats: [BEFORE(), RUNNING(), RUNNING(), Object.assign(AFTER(), {last_run: stuck})]});
-    await P.settle();
-    await P.click();
-    await P.settle();
-    assert(msg(P) === WAITING, msg(P));
-    await P.until(() => msg(P) === UNRECORDED || P.els.btnNewsInc.disabled === false, '它的结论', 8000);
-    assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
-    assert(card(P) === shown(AFTER().sources), '卡片要是库里的现状');
-    assert(P.els.newsLast.textContent.endsWith('\n上次增量 11-29 23:39 · 已结束(结果没记进任务表)'),
-      JSON.stringify(P.els.newsLast.textContent));
   });
 
   test('服务重启过(排队的任务是内存里的, 丢了): 下一次查询就如实说「没有跑」, 请再点一次 — 不干等 15 分钟', async () => {
@@ -630,7 +683,6 @@ function test(name, fn) { out.push((async () => {
     assert(/id="newsLast"/.test(html), '卡片里要有显示「最近抓取 / 上次增量」的元素');
     for (const id of ['newsStat', 'newsDetail', 'btnNewsInc', 'btnNewsBackfill', 'newsMsg']) assert(html.includes(`id="${id}"`), id);
   });
-
   (await Promise.all(out)).forEach(line => console.log(line));
   console.log((bad ? 'SOME FAILED' : 'ALL TESTS PASS') + ` passed ${n - bad} failed ${bad}`);
   process.exit(bad || n === 0 ? 1 : 0);

@@ -212,12 +212,16 @@ def enqueue(kind, fn, target="", trigger="manual", _force=False, seq_out=None):
     一轮限频调用); 完成态(done)不拦 — 失败重跑/定时重入不受影响。
     _force: 跳过去重 — 仅供任务自身的"让道续排"(运行中给自己排后续片,
     此时自己的登记簿条目必为running, 见 /api/ai/analyze-all)。
-    seq_out: 给了一个列表的话, 入队成功后把这一次的凭据放进去 — 调用方(页面)凭它认「哪一个任务才是我这次入队的」(见 ticket)"""
+    seq_out: 给了一个列表的话, 入队成功后把这一次的凭据放进去 — 调用方(页面)凭它认「哪一个任务才是我这次入队的」(见 ticket)。
+    因为同一个任务已经在排队 / 在跑而被拒时, 放进去的是拒我的那一个任务的凭据: 调用方可以接着等它的结果
+    (是同一个任务, 等它和等自己入的那个一样), 走的是查状态的同一条路。别的拒绝(队列满了)不放"""
     if not _force:
         for e in _log_entries():                 # 读登记簿只走 _log_entries(): 两个请求同时入队时, 一个在读、一个在写
             if (e.get("kind") == kind and e.get("target") == target
                     and e.get("state") in ("queued", "running")):
                 st = "运行" if e.get("state") == "running" else "排队"
+                if seq_out is not None:                  # 把拒我的那一个任务的凭据交给调用方(见函数说明)
+                    seq_out.append(f"{_BOOT}-{e['seq']}")
                 return False, f"同任务正在{st}中, 已忽略重复入队"
     if _q.qsize() >= QUEUE_CAP:
         return False, "任务队列已满(20), 请稍后再试"
@@ -278,17 +282,6 @@ def _note_unrecorded(seq, job_id):
     _unrecorded[seq] = job_id
     while len(_unrecorded) > _UNRECORDED_KEEP:
         _unrecorded.popitem(last=False)
-
-
-def live_state(kind):
-    """内存登记簿里的实况: 这一类任务此刻有没有正在跑的 / 排着队的。
-    页面入队被拒之后靠它决定等不等 — 任务表要等任务建了行才有记录(建行的那次提交要是赶上库被占着, 会晚几秒),
-    所以「正在跑」得以登记簿为准, 不能只看任务表"""
-    state = {"running": False, "queued": False}
-    for e in _log_entries():
-        if e.get("kind") == kind and e.get("state") in state:
-            state[e["state"]] = True
-    return state
 
 
 def unrecorded_ids():
@@ -438,13 +431,14 @@ def _execute(item):
     if seq is not None and _seq_jobs.get(seq) is None:   # 起跑了但任务行没建成(库出错): 不能让页面一直以为它在跑
         _seq_jobs[seq] = -1
     if jid is not None:                                   # 任务表里有这一行才收尾 — 建行的提交就失败了的话没有那一行可写
+        end = (round(time.time() - t0, 1), _now())        # 任务体跑完的这一刻: (用时, 结束时刻) 在这里定下来, 之后不再变(见 _stamp_tail)
         try:
-            dur = _stamp_tail(job, rc, t0)
-            append(f"[{utcnow_str()}] 结束: {'成功' if rc == 0 else '失败'} ({dur}s)")
+            _stamp_tail(job, rc, end)
+            append(f"[{utcnow_str()}] 结束: {'成功' if rc == 0 else '失败'} ({end[0]}s)")
             db.session.commit()
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
-            if not _close_row_again(job, item, lines, rc, t0):   # 回滚之后隔一下再记一次
+            if not _close_row_again(job, item, lines, rc, end):   # 回滚之后隔一下再记一次
                 if seq is not None:                             # 任务表里的那一行收不收得进去, 页面都不能照着它一直等:
                     if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
                         _note_unrecorded(seq, jid)
@@ -453,25 +447,27 @@ def _execute(item):
         _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
 
 
-def _stamp_tail(job, rc, t0):
-    """把任务的结果记到任务表里那一行上(只改对象上的字段, 不提交) → 用时(秒)。
-    第一次收尾和失败后的重记都走它: 两处各写一遍的话, 往后加一个只在收尾时写的字段就会漏掉一边"""
+def _stamp_tail(job, rc, end):
+    """把任务的结果记到任务表里那一行上(只改对象上的字段, 不提交)。
+    end = (用时(秒), 结束时刻): 任务体跑完的那一刻在 _execute 里算好的那一对, 第一次收尾和失败后的重记用的是同一对 —
+    第一次提交要是赶上库被占着, 会先等上几秒才失败, 重记时再算一遍就把等锁的时间也算进了任务的用时
+    (任务表里比日志里那行「结束 (Ns)」的大, 卡片上的「成功(N 秒)」跟着偏大)。
+    两处都走它: 各写一遍的话, 往后加一个只在收尾时写的字段就会漏掉一边"""
     job.rc = rc
     job.status = "done" if rc == 0 else "fail"
-    job.duration_s = round(time.time() - t0, 1)
-    job.finished_at = _now()
-    return job.duration_s
+    job.duration_s, job.finished_at = end
 
 
-def _close_row_again(job, item, lines, rc, t0):
+def _close_row_again(job, item, lines, rc, end):
     """任务收尾那一次提交失败之后, 再记一次。
     库被占着多半是转瞬的事(别的写入方的提交、回测页在拉数据): 不重记的话, 任务表里的这一行永远停在「运行中」—
     任务中心的轮询按「有没有运行中的行」判断, 从此一直显示运行中, 更新 / 补全按钮被禁用到服务重启。
+    end: 同 _stamp_tail
     → True 第二次记进去了; False 还是不行(调用方按「跑完了只是没收进任务表」处理)"""
     try:
         db.session.rollback()                             # 失败的提交会让会话停在「要回滚」的状态: 先清掉
         time.sleep(_TAIL_RETRY_WAIT)
-        _stamp_tail(job, rc, t0)
+        _stamp_tail(job, rc, end)
         job.log = "\n".join(lines)                        # 「结束」那一行第一次就已经追加进 lines 了
         db.session.commit()
         print(f"[jobs] ✓ 任务收尾第二次才记进去({item['kind']}/{item['target']})")

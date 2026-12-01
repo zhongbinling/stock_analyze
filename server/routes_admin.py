@@ -1013,9 +1013,8 @@ def api_macro_news_stats():
     if seq is not None:                         # 带了它: 多回「这一个任务现在的状态」, 页面凭它认任务(见入队接口)
         out["ticket"] = jobs.ticket(seq)
     unrecorded = jobs.unrecorded_ids()          # 跑完了但没收进任务表的那几个(任务表里还停在「运行中」)。
-                                               # 这两样都先读、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
+                                               # 这一样先读、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
                                                # 反过来的话正好跨在收尾那一下的请求会回「已结束 + 旧数字」
-    out["live"] = jobs.live_state("news_inc")   # 这一类任务此刻在内存里正在跑 / 排着队(页面入队被拒后靠它决定等不等)
     p = FN.MACRO_DB
     if p.exists():
         con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
@@ -1052,7 +1051,9 @@ def api_macro_news_fetch():
     """D1-28 N1: 抓取控制 — mode=backfill(全史回补)/incremental(近3日+em)。
     D1-31: incremental亦入队 — 曾同步'秒级', 实际含tushare限频重试+三路
     快讯+渐进回补10日, 阻塞请求分钟级且与更新链并发写macro.db
-    入队成功时回 seq(入队凭据: 本进程的标识-入队序号): 数据管理页查状态时原样带回, 靠它认「哪一个任务才是这次点击的」(见 jobs.ticket)"""
+    入队成功时回 seq(入队凭据: 本进程的标识-入队序号): 数据管理页查状态时原样带回, 靠它认「哪一个任务才是这次点击的」(见 jobs.ticket)。
+    因为同一个任务已经在排队 / 在跑而被拒(409)时也回 seq — 是拒我的那一个任务的凭据, 页面拿着它接着等那一个任务的结果
+    (别的拒绝, 比如队列满了, 不带)"""
     from server import jobs
     d = request.get_json(force=True, silent=True) or {}
     mode = d.get("mode", "incremental")
@@ -1072,11 +1073,12 @@ def api_macro_news_fetch():
             append(ln)                # 抓取过程的打印进的是服务日志, 任务日志里什么也看不出来
         return 1 if failed else 0     # 有来源没取到: 任务记为失败(原先照样报成功)
     # 入队凭据交给页面: 页面每 2 秒带着它查一次状态, 等「这一个任务」结束 — 凭据是这一个进程发给这一次入队的,
-    # 不用页面记的任务编号, 也不用拿钟去比(两个钟有偏差、系统时钟被调整都会认错)
+    # 不用页面记的任务编号, 也不用拿钟去比(两个钟有偏差、系统时钟被调整都会认错)。被拒(同一个任务已经在排队 / 在跑)时
+    # seq_out 里是拒我的那一个任务的凭据: 页面等的是它, 同一条路
     seq_out = []
     ok, msg = jobs.enqueue("news_inc", fn, target="宏观新闻·增量", trigger="manual", seq_out=seq_out)
     return jsonify({"ok": bool(ok), "msg": msg + (" — 进度与结果见任务中心" if ok else ""),
-                    **({"seq": seq_out[0]} if ok else {})}), \
+                    **({"seq": seq_out[0]} if seq_out else {})}), \
         (200 if ok else 409)
 
 
