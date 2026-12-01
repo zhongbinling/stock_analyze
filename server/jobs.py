@@ -189,7 +189,8 @@ _q_seq = itertools.count(1)
 _BOOT = format(int(time.time()), "x") + format(os.getpid() & 0xFFFF, "04x")   # 本进程的标识(启动时刻 + 进程号): 入队序号每个进程都从头数, 交给页面的凭据要拼上它, 上一个进程发的才不会被认成新任务
 _MISSING = object()
 _seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 没跑成是 -1)
-_unrecorded = {}                              # 入队序号 → 任务表里的编号: 任务体跑完了, 但收尾没能记进任务表(那一行停在「运行中」)
+_unrecorded = collections.OrderedDict()        # 入队序号 → 任务表里的编号: 任务体跑完了, 但收尾没能记进任务表(那一行停在「运行中」)
+_UNRECORDED_KEEP = 100                         # 这张表最多记这么多笔(每次收尾失败多一笔)
 _SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
 HEARTBEAT_FILE = ROOT / "data" / "task_heartbeat.json"
@@ -268,11 +269,19 @@ def ticket(t):
     return row.status if row is not None else None
 
 
-def unrecorded_job(t):
-    """ticket() 回 "unrecorded" 的那一个任务在任务表里的编号 — 页面靠它把卡片上那一行(任务表里还停在「运行中」)
-    如实地写成「已结束」; 别的情况是 None"""
-    seq = _seq_of(t)
-    return _unrecorded.get(seq) if seq is not None else None
+def _note_unrecorded(seq, job_id):
+    """记一笔「任务体跑完了, 但收尾没能记进任务表」。
+    先记这一笔、再把登记表里的序号标成没跑成(_execute 里就是这个顺序): 查状态是先看这张表、再看登记表 —
+    反过来的话, 两笔之间被请求线程查到, 会把一个跑完了的任务说成「没跑」"""
+    _unrecorded[seq] = job_id
+    while len(_unrecorded) > _UNRECORDED_KEEP:
+        _unrecorded.popitem(last=False)
+
+
+def unrecorded_ids():
+    """跑完了但没能记进任务表的那几个任务在任务表里的编号 — 页面接口拿它把卡片上那一行(任务表里还停在「运行中」)
+    如实地标成「已结束」"""
+    return set(_unrecorded.values())
 
 
 def queue_snapshot() -> list:
@@ -424,9 +433,9 @@ def _execute(item):
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
             if seq is not None:                             # 任务表里的那一行收不收得进去, 页面都不能照着它一直等:
-                _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成; 跑过了、只是没收尾 = 记进 _unrecorded
-                if ran:
-                    _unrecorded[seq] = job.id
+                if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
+                    _note_unrecorded(seq, job.id)
+                _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成
         if item["kind"] == "update":
             _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
 

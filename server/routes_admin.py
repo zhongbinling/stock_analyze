@@ -1008,13 +1008,13 @@ def api_macro_news_stats():
     import fetch_news as FN
     import sqlite3 as sq
     out = {"sources": [], "total": 0, "last_fetch": None, "last_pull": None, "last_run": None}
+    from server import jobs
     seq = request.args.get("seq")               # 入队接口回给页面的凭据(本进程的标识-入队序号)
-    if seq is not None:                         # 带了它: 多回「这一个任务现在的状态」, 页面凭它认任务(见入队接口)。
-        from server import jobs                # 先读它、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
-        out["ticket"] = jobs.ticket(seq)       # 反过来的话, 正好跨在收尾那一下的请求会回「已结束 + 旧数字」
-        job = jobs.unrecorded_job(seq)         # 跑完了但没收进任务表的那一个: 页面要把卡片上那一行(任务表里还停在「运行中」)如实写
-        if job is not None:
-            out["ticket_job"] = job
+    if seq is not None:                         # 带了它: 多回「这一个任务现在的状态」, 页面凭它认任务(见入队接口)
+        out["ticket"] = jobs.ticket(seq)
+    unrecorded = jobs.unrecorded_ids()          # 跑完了但没收进任务表的那几个(任务表里还停在「运行中」)。
+                                               # 这两样都先读、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
+                                               # 反过来的话正好跨在收尾那一下的请求会回「已结束 + 旧数字」
     p = FN.MACRO_DB
     if p.exists():
         con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
@@ -1037,6 +1037,8 @@ def api_macro_news_stats():
         out["last_run"] = {"id": last.id, "status": last.status, "rc": last.rc,
                            "at": last.started_at.strftime("%Y-%m-%d %H:%M") if last.started_at else "",
                            "duration": last.duration_s,
+                           # 任务体跑完了、只是收尾没能记进任务表(那一行停在「运行中」): 页面如实写成「已结束」
+                           "unrecorded": last.id in unrecorded,
                            # 任务日志里属于这次拉取的那几行(去掉「开始 / 结束」两行)
                            "detail": [ln for ln in (last.log or "").splitlines()
                                       if ln.strip() and not ln.startswith("[")]}

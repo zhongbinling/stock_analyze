@@ -791,7 +791,7 @@ loadSkPool();
 // D1-28 N1: 宏观新闻抓取卡
 // 卡片上的数字在「任务真的结束」之后才刷新。原先固定在点击后第 20 秒刷新一次: 任务要 20 ~ 30 秒(三路快讯是最后才写库的),
 // 刷新的时候数据还没进库, 看起来就像没拉到(2026-11-28 实测), 而且之后再也不刷新; 任务日志里也只有一句没有数字的「完成」。
-function newsRender(d, doneId) {                   // doneId: 跑完了但没收进任务表的那一个任务(任务表里它还停在「运行中」)
+function newsRender(d) {
   const srcs = d.sources || [];                     // 列表: 顺序就是卡片上的顺序(官方宏观在前)
   const r = d.last_run;
   $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
@@ -805,7 +805,9 @@ function newsRender(d, doneId) {                   // doneId: 跑完了但没收
   if (d.last_fetch) last += (last ? ' · ' : '') + `最近入库: ${cut(d.last_fetch)}`;
   if (!last) last = '还没抓取过';
   if (r) {
-    const st = r.status === 'running' ? (r.id === doneId ? '已结束(结果没记进任务表)' : '运行中')
+    // 任务表里它还停在「运行中」(收尾时库写不进去): 接口如实标了出来(unrecorded), 这里也如实写 — 每一条渲染路径
+    // (页面加载、「刷新」、任务中心的轮询、等按钮的那一段)都走这一个函数, 别只在其中一条上改
+    const st = r.status === 'running' ? (r.unrecorded ? '已结束(结果没记进任务表)' : '运行中')
                                       : r.status === 'done' ? '成功' : '失败';
     last += `\n上次增量 ${r.at.slice(5)} · ${st}${r.duration != null ? `(${Math.round(r.duration)} 秒)` : ''}`;
     if ((r.detail || []).length) last += '\n' + r.detail.join('\n');
@@ -853,8 +855,8 @@ async function newsWait(posted, seq) {
           if ($('newsMsg').textContent !== hint) $('newsMsg').textContent = hint;
           continue;
         }
-        if (t === 'unrecorded') {                 // 跑完了, 但结果没能记进任务表(收尾落库失败): 别说它「没有跑」,
-          newsRender(d, d.ticket_job);            // 卡片上那一行也别照着任务表写「运行中」
+        if (t === 'unrecorded') {                 // 跑完了, 但结果没能记进任务表(收尾落库失败): 别说它「没有跑」
+          newsRender(d);                          // 卡片上那一行由 newsRender 照着接口的标注写「已结束」
           $('newsMsg').textContent = '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状';
           return;
         }
@@ -867,9 +869,10 @@ async function newsWait(posted, seq) {
         return;
       }
       const r = d.last_run;
-      if (r && r.status !== 'running') {             // 被拒时等的那个正在跑的任务结束了
+      if (r && (r.status !== 'running' || r.unrecorded)) {   // 被拒时等的那个任务结束了(跑完了却没收进任务表的, 接口会标出来)
         newsRender(d);
-        $('newsMsg').textContent = r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
+        $('newsMsg').textContent = r.unrecorded ? '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状'
+                                     : r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';
         return;
       }
     }

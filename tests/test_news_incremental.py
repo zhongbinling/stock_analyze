@@ -924,6 +924,8 @@ def test_ticket_of_a_job(server_app, monkeypatch):
         jid = J._seq_jobs[seq]
         row = _db.session.get(Job, jid)
         assert (row.kind, row.status, seen, J.ticket(seq_out[0])) == ("news_inc", "done", ["running"], "done")
+        shown_ = server_app["client"].get("/admin/api/macro/news/stats").get_json()["last_run"]
+        assert (shown_["status"], shown_["unrecorded"]) == ("done", False), f"正常记下来的任务不带「没收尾」的标注: {shown_}"
     # 起跑了、任务表里的行还没建成的那一下(几毫秒的窗口): 页面正好在这时查, 不能说它「没跑」
     J._seq_jobs[seq] = None
     with server_app["app"].app_context():
@@ -953,17 +955,27 @@ def test_ticket_of_a_job(server_app, monkeypatch):
         append("做完了")
         fail_now["on"] = True                                     # 从这以后的提交都会失败(收尾那一次就是)
         return 0
+    peeked = []
+
+    class PeekOnWrite(dict):
+        """登记表每写一笔, 请求线程恰好这会儿来查一次状态"""
+        def __setitem__(self, key, value):
+            dict.__setitem__(self, key, value)
+            if value == -1:
+                peeked.append(J.ticket(late[0]))
     J.enqueue("news_inc", fn_late, target="宏观新闻·增量", seq_out=late)
     with monkeypatch.context() as m:
         m.setattr(Session, "commit", commit)
+        m.setattr(J, "_seq_jobs", PeekOnWrite(J._seq_jobs))
         run()
     with server_app["app"].app_context():
         stuck = Job.query.order_by(Job.id.desc()).first()
     assert stuck.status == "running", f"前提: 任务表里的那一行停在了「运行中」(实际 {stuck.status})"
     assert J.ticket(late[0]) == "unrecorded", "任务跑完了、只是收尾没落进库: 要和「没有跑」分开说, 页面不能叫用户再点一次"
+    assert peeked == ["unrecorded"], "登记表写「没跑成」的那一刻来查, 也必须已经说得出「跑完了只是没收尾」(两笔登记的先后)"
     r = server_app["client"].get(f"/admin/api/macro/news/stats?seq={late[0]}").get_json()
-    assert (r["ticket"], r["ticket_job"], r["last_run"]["status"]) == ("unrecorded", stuck.id, "running"), r
-    assert "ticket_job" not in server_app["client"].get(f"/admin/api/macro/news/stats?seq={out2[0]}").get_json()
+    assert (r["ticket"], r["last_run"]["status"], r["last_run"]["unrecorded"]) == ("unrecorded", "running", True), r
+    assert J.unrecorded_ids() == {stuck.id}
 
     # 任务体根本没跑的两种情形(库被占着): 任务表的行就没建起来 / 行建起来了、但紧接着的提交就失败了 —
     # 都要说「没跑成」, 不能说成「跑完了只是没收尾」(第六轮评审查出来: 第五轮的修复把这两种情形也说成了跑完了)
@@ -1017,6 +1029,10 @@ def test_ticket_of_a_job(server_app, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(J, "_seq_jobs", EvictOnScan(J._seq_jobs))
         assert J.ticket(out4[0]) is None, "查的这一刻被挤出去: 回空, 不抛异常"
+    # 「跑完了只是没收尾」的登记也设上限: 每次收尾失败多一笔, 不设上限的话服务跑上几周会一直涨
+    for i in range(105):
+        J._note_unrecorded(i, i)
+    assert len(J._unrecorded) == 100 and 0 not in J._unrecorded and 104 in J._unrecorded
     J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
     J._seq_jobs.clear()
     J._unrecorded.clear()
@@ -1189,4 +1205,4 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
     # 条数写死(不是只卡下限): 删掉用例时这里先发现
-    assert n == 25 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    assert n == 27 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
