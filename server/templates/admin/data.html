@@ -827,6 +827,7 @@ const newsSleep = ms => new Promise(r => setTimeout(r, ms));
 // 接口给的本来就是编号最大的那一个任务, 正在跑的只能是它, 等它结束就行。
 async function newsWait(posted, seq) {
   try {
+    let waitMin = 0;                     // 入队被拒时: 要等的任务编号不小于它(见下面)
     if (posted) {
       if (seq === undefined) {          // 接口没回序号(页面是新模板、服务进程还是旧代码的时候会这样): 认不出这一次的任务, 不等
         $('newsMsg').textContent = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
@@ -840,6 +841,9 @@ async function newsWait(posted, seq) {
       if (d) newsRender(d);                           // 顺手把卡片换成现在的样子(拒我的那个任务可能刚好已经跑完)
       const r = d && d.last_run;
       if (!r || r.status !== 'running') return;       // 没有正在跑的同类任务(队列满了, 或者它刚好已经跑完): 不等
+      // 最新的一条要是以前「跑完了却没收进任务表」的(任务表里停在「运行中」): 拒我的那一个只是排在队列里、还没起跑,
+      // 要等的是比它新的那一个 — 不然第一下查询就会拿这条旧记录交差
+      waitMin = r.unrecorded ? r.id + 1 : r.id;
       $('newsMsg').textContent = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
     }
     for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
@@ -869,7 +873,7 @@ async function newsWait(posted, seq) {
         return;
       }
       const r = d.last_run;
-      if (r && (r.status !== 'running' || r.unrecorded)) {   // 被拒时等的那个任务结束了(跑完了却没收进任务表的, 接口会标出来)
+      if (r && r.id >= waitMin && (r.status !== 'running' || r.unrecorded)) {   // 被拒时等的那个任务结束了(跑完了却没收进任务表的, 接口会标出来)
         newsRender(d);
         $('newsMsg').textContent = r.unrecorded ? '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状'
                                      : r.status === 'done' ? '✓ 拉取完成, 数字已刷新' : '✗ 这次拉取没有全部成功, 原因见下面';

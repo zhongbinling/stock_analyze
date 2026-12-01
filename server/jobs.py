@@ -191,6 +191,7 @@ _MISSING = object()
 _seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 没跑成是 -1)
 _unrecorded = collections.OrderedDict()        # 入队序号 → 任务表里的编号: 任务体跑完了, 但收尾没能记进任务表(那一行停在「运行中」)
 _UNRECORDED_KEEP = 100                         # 这张表最多记这么多笔(每次收尾失败多一笔)
+_TAIL_RETRY_WAIT = 1.0                         # 任务收尾落库失败后, 隔多少秒再记一次(库被占着多半是转瞬的事)
 _SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
 HEARTBEAT_FILE = ROOT / "data" / "task_heartbeat.json"
@@ -280,8 +281,8 @@ def _note_unrecorded(seq, job_id):
 
 def unrecorded_ids():
     """跑完了但没能记进任务表的那几个任务在任务表里的编号 — 页面接口拿它把卡片上那一行(任务表里还停在「运行中」)
-    如实地标成「已结束」"""
-    return set(_unrecorded.values())
+    如实地标成「已结束」。先 list() 一步取完: 这是请求线程在读, 工作线程可能正在往里记"""
+    return set(list(_unrecorded.values()))
 
 
 def queue_snapshot() -> list:
@@ -402,13 +403,15 @@ def _execute(item):
 
     rc = 1
     ran = False                                    # 任务体执行过没有(见下面收尾落库失败那一处)
-    try:
+    jid = None                                     # 任务表里那一行的编号: 建行之后马上记下来 — 收尾的提交真的失败时,
+    try:                                           # 会话停在「要回滚」的状态, 这时候去读任务对象的属性会抛异常
         job = Job(kind=item["kind"], target=item["target"], trigger=item["trigger"],
                   status="running", started_at=_now())
         db.session.add(job)
         db.session.commit()
         if seq is not None:
-            _seq_jobs[seq] = job.id
+            jid = job.id
+            _seq_jobs[seq] = jid
         append(f"[{utcnow_str()}] 开始: {item['kind']} {item['target'] or ''}")
         ran = True                                # 任务体开始执行了: 之后收尾要是没能记进任务表, 和「没跑成」是两回事
         rc = int(item["fn"](append) or 0)
@@ -432,12 +435,38 @@ def _execute(item):
             db.session.commit()
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
-            if seq is not None:                             # 任务表里的那一行收不收得进去, 页面都不能照着它一直等:
-                if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
-                    _note_unrecorded(seq, job.id)
-                _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成
+            if not _close_row_again(job, item, lines, rc, t0):   # 回滚之后隔一下再记一次
+                if seq is not None:                             # 任务表里的那一行收不收得进去, 页面都不能照着它一直等:
+                    if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
+                        _note_unrecorded(seq, jid)
+                    _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成
         if item["kind"] == "update":
             _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
+
+
+def _close_row_again(job, item, lines, rc, t0):
+    """任务收尾那一次提交失败之后, 再记一次。
+    库被占着多半是转瞬的事(别的写入方的提交、回测页在拉数据): 不重记的话, 任务表里的这一行永远停在「运行中」—
+    任务中心的轮询按「有没有运行中的行」判断, 从此一直显示运行中, 更新 / 补全按钮被禁用到服务重启。
+    → True 第二次记进去了; False 还是不行(调用方按「跑完了只是没收进任务表」处理)"""
+    try:
+        db.session.rollback()                             # 失败的提交会让会话停在「要回滚」的状态: 先清掉
+        time.sleep(_TAIL_RETRY_WAIT)
+        job.rc = rc
+        job.status = "done" if rc == 0 else "fail"
+        job.duration_s = round(time.time() - t0, 1)
+        job.finished_at = _now()
+        job.log = "\n".join(lines)                        # 「结束」那一行第一次就已经追加进 lines 了
+        db.session.commit()
+        print(f"[jobs] ✓ 任务收尾第二次才记进去({item['kind']}/{item['target']})")
+        return True
+    except Exception as e:                                # noqa: BLE001
+        print(f"[jobs] ⚠ 任务收尾第二次还是没记进去({item['kind']}/{item['target']}): {e}")
+        try:
+            db.session.rollback()
+        except Exception:                                 # noqa: BLE001
+            pass
+        return False
 
 
 # ---------------------------------------------------------------- 子进程执行

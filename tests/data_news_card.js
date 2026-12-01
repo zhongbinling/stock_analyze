@@ -458,7 +458,24 @@ function test(name, fn) { out.push((async () => {
     assert(Q.els.newsLast.textContent.endsWith('上次增量 11-29 23:39 · 运行中'), JSON.stringify(Q.els.newsLast.textContent));
   });
 
-  test('页面重新打开 / 点「刷新」(任务中心的轮询也走它): 那一行同样写「已结束(结果没记进任务表)」, 不能又变回「运行中」', async () => {
+  test('入队被拒(同一个任务排在队列里), 而状态里最新的那一条是以前「跑完了却没收进任务表」的记录: 不拿它交差, 等排队的那一个跑完', async () => {
+    const stuck = {id: 570, status: 'running', rc: null, at: PREV_RUN.at, duration: null, detail: [], unrecorded: true};
+    const flag = {done: false};
+    const P = open({post: new Error('同任务正在排队中, 已忽略重复入队'),
+                    stats: [Object.assign(BEFORE(), {last_run: stuck}),
+                            () => Object.assign(flag.done ? AFTER() : BEFORE(), {last_run: flag.done ? clone(RUN_DONE) : stuck})]});
+    await P.settle();
+    await P.click();
+    await P.settle();
+    assert(msg(P) === WAITING, msg(P));
+    await P.until(() => P.nStats() >= 4 || msg(P) !== WAITING, '查询过几次状态');
+    assert(msg(P) === WAITING && P.els.btnNewsInc.disabled === true, '排队的那一个还没跑: 不能拿以前那条没收尾的记录交差: ' + msg(P));
+    flag.done = true;
+    await P.until(() => msg(P) === DONE, '排队的那一个跑完', 8000);
+    assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
+  });
+
+  test('页面重新打开 / 点「刷新」(都走 loadNewsStat): 那一行同样写「已结束(结果没记进任务表)」, 不能又变回「运行中」', async () => {
     const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: [], unrecorded: true};
     const P = open({stats: [Object.assign(AFTER(), {last_run: stuck})]});
     await P.settle();                                             // 页面加载: 没点过按钮, 照样要写对
