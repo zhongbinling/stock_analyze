@@ -1012,6 +1012,9 @@ def api_macro_news_stats():
     if seq is not None:                         # 带了它: 多回「这一个任务现在的状态」, 页面凭它认任务(见入队接口)。
         from server import jobs                # 先读它、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
         out["ticket"] = jobs.ticket(seq)       # 反过来的话, 正好跨在收尾那一下的请求会回「已结束 + 旧数字」
+        job = jobs.unrecorded_job(seq)         # 跑完了但没收进任务表的那一个: 页面要把卡片上那一行(任务表里还停在「运行中」)如实写
+        if job is not None:
+            out["ticket_job"] = job
     p = FN.MACRO_DB
     if p.exists():
         con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)

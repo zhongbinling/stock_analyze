@@ -318,7 +318,7 @@ def _em_cursor(js):
     if "sortEnd" not in data:
         return None
     end = data["sortEnd"]
-    if end is None or end == "" or end == 0:
+    if end is None or end == "" or end == 0 or end == "0":
         return ""
     return str(end) if isinstance(end, (str, int)) and not isinstance(end, bool) else None
 

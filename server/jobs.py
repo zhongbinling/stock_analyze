@@ -188,7 +188,8 @@ _queue_log = collections.deque(maxlen=40)      # 入队序号→条目
 _q_seq = itertools.count(1)
 _BOOT = format(int(time.time()), "x") + format(os.getpid() & 0xFFFF, "04x")   # 本进程的标识(启动时刻 + 进程号): 入队序号每个进程都从头数, 交给页面的凭据要拼上它, 上一个进程发的才不会被认成新任务
 _MISSING = object()
-_seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 建不成是 -1, 跑完了但收尾没落进库是 -2)
+_seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 没跑成是 -1)
+_unrecorded = {}                              # 入队序号 → 任务表里的编号: 任务体跑完了, 但收尾没能记进任务表(那一行停在「运行中」)
 _SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
 HEARTBEAT_FILE = ROOT / "data" / "task_heartbeat.json"
@@ -230,33 +231,48 @@ def enqueue(kind, fn, target="", trigger="manual", _force=False, seq_out=None):
     return True, "已加入队列"
 
 
+def _seq_of(t):
+    """入队凭据 → 入队序号; 不像一个凭据, 或者不是本进程发的: None。
+    isdecimal 而不是 isdigit(上标数字 isdigit 也为真, int 不了); 位数也要卡住(int() 对超过 4300 位的串会抛异常)"""
+    boot, _, num = str(t).partition("-")
+    if not (num.isdecimal() and len(num) <= 9) or boot != _BOOT:
+        return None
+    return int(num)
+
+
 def ticket(t):
     """入队凭据(本进程的标识-入队序号, enqueue 交给调用方的那个)→ 它那个任务现在的状态:
     "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 / "unrecorded" 跑完了但收尾没能记进任务表 /
     None = 这个任务在本进程里没跑成(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
-    起跑了但任务表里的行没建成, 也是 None; 不是本进程发的凭据同样不认)。
+    起跑了但任务表里的行没建成、或者任务体还没轮到执行库就出错了, 也是 None; 不是本进程发的凭据同样不认)。
     给页面认「哪一个任务才是我这次入队的」用 — 入队接口把凭据回给页面, 页面查状态时带上它。
     靠它而不是靠时间或页面记的编号: 凭据是这一个进程发给这一次入队的, 不会认错。
     先看登记簿里是不是还排着队, 再看登记: 工作线程是先登记「起跑了」、再去改登记簿的 —
     顺序反过来的话, 请求正好夹在这两步之间会把一个刚起跑的任务说成「没跑」"""
-    boot, _, num = str(t).partition("-")
-    if not num.isdecimal() or boot != _BOOT:     # 不像一个凭据, 或者不是本进程发的(isdecimal: 上标数字 isdigit 也为真, int 不了)
+    seq = _seq_of(t)
+    if seq is None:
         return None
-    seq = int(num)
     if any(e.get("seq") == seq for e in queue_snapshot()):
         return "queued"
+    if seq in _unrecorded:
+        return "unrecorded"
     jid = _seq_jobs.get(seq, _MISSING)           # 一步取: 分成「在不在」和「取值」两步的话, 中间被工作线程挤出会抛异常
     if jid is _MISSING:
         return None
     if jid is None:
         return "running"
-    if jid == -2:
-        return "unrecorded"
     if jid < 0:
         return None
     from server.models import Job
     row = db.session.get(Job, jid)
     return row.status if row is not None else None
+
+
+def unrecorded_job(t):
+    """ticket() 回 "unrecorded" 的那一个任务在任务表里的编号 — 页面靠它把卡片上那一行(任务表里还停在「运行中」)
+    如实地写成「已结束」; 别的情况是 None"""
+    seq = _seq_of(t)
+    return _unrecorded.get(seq) if seq is not None else None
 
 
 def queue_snapshot() -> list:
@@ -376,6 +392,7 @@ def _execute(item):
         db.session.commit()
 
     rc = 1
+    ran = False                                    # 任务体执行过没有(见下面收尾落库失败那一处)
     try:
         job = Job(kind=item["kind"], target=item["target"], trigger=item["trigger"],
                   status="running", started_at=_now())
@@ -384,6 +401,7 @@ def _execute(item):
         if seq is not None:
             _seq_jobs[seq] = job.id
         append(f"[{utcnow_str()}] 开始: {item['kind']} {item['target'] or ''}")
+        ran = True                                # 任务体开始执行了: 之后收尾要是没能记进任务表, 和「没跑成」是两回事
         rc = int(item["fn"](append) or 0)
     except Exception as e:  # noqa: BLE001
         try:
@@ -405,8 +423,10 @@ def _execute(item):
             db.session.commit()
         except Exception as e:                              # noqa: BLE001
             print(f"[jobs] ⚠ 任务收尾落库失败({item['kind']}/{item['target']}): {e}")
-            if seq is not None:                             # 任务跑完了、只是没收进任务表(那一行会一直停在「运行中」):
-                _seq_jobs[seq] = -2                         # 页面照这个如实说, 既不等它、也不叫用户再点一次
+            if seq is not None:                             # 任务表里的那一行收不收得进去, 页面都不能照着它一直等:
+                _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成; 跑过了、只是没收尾 = 记进 _unrecorded
+                if ran:
+                    _unrecorded[seq] = job.id
         if item["kind"] == "update":
             _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
 

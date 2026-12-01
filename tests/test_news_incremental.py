@@ -556,9 +556,9 @@ def test_em_cursor_is_only_needed_when_paging(db, monkeypatch):
 
 
 def test_em_end_of_feed_cursor_stops_the_paging_on_any_page(db, monkeypatch):
-    """东财回「到头了」的游标(0 / 空 / null): 不管翻到第几页都到此为止。只在第一页认它的话, 第二页起的空游标会被当成
+    """东财回「到头了」的游标(0 / 空 / null / 字符串 "0"): 不管翻到第几页都到此为止。只在第一页认它的话, 第二页起的空游标会被当成
     「再从第一页取」, 第一页 / 第二页来回请求到页数上限(第五轮评审用探针抓到: 10 次请求, 本该 2 次)"""
-    for end in (0, None, ""):
+    for end in (0, None, "", "0"):
         get = _fake_get(monkeypatch, _EM_URL={
             "": _em([("2026-11-28 22:01:00", "a", ""), ("2026-11-28 07:57:21", "b", "")], "游标1"),
             "游标1": {"data": {"fastNewsList": [{"title": "c", "summary": "", "showTime": "2026-11-27 16:00:00",
@@ -872,6 +872,8 @@ def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app,
     assert c.get(f"{stats}?seq=abc").get_json()["ticket"] is None         # 不像一个凭据的: 也是空
     r = c.get(f"{stats}?seq={J._BOOT}-%C2%B2")                             # 上标数字「²」: isdigit() 为真, int() 会抛
     assert r.status_code == 200 and r.get_json()["ticket"] is None, "不像凭据的凭据不能让接口 500"
+    r = c.get(f"{stats}?seq={J._BOOT}-" + "9" * 4301)                       # 超长的序号: int() 有位数上限(4300 位)
+    assert r.status_code == 200 and r.get_json()["ticket"] is None, "超长的序号不能让接口 500"
 
 
 def test_a_credential_from_the_previous_process_is_not_mistaken_for_a_new_job(server_app, monkeypatch):
@@ -887,6 +889,7 @@ def test_a_credential_from_the_previous_process_is_not_mistaken_for_a_new_job(se
         J._q.get_nowait()
     J._queue_log.clear()
     J._seq_jobs.clear()
+    J._unrecorded.clear()
     J.enqueue("news_inc", lambda append: 0, target="宏观新闻·增量", seq_out=new)
     assert new[0] != old[0] and new[0].partition("-")[2] == old[0].partition("-")[2], (old, new)   # 同一个号, 不同的进程
     assert J.ticket(new[0]) == "queued"
@@ -958,6 +961,31 @@ def test_ticket_of_a_job(server_app, monkeypatch):
         stuck = Job.query.order_by(Job.id.desc()).first()
     assert stuck.status == "running", f"前提: 任务表里的那一行停在了「运行中」(实际 {stuck.status})"
     assert J.ticket(late[0]) == "unrecorded", "任务跑完了、只是收尾没落进库: 要和「没有跑」分开说, 页面不能叫用户再点一次"
+    r = server_app["client"].get(f"/admin/api/macro/news/stats?seq={late[0]}").get_json()
+    assert (r["ticket"], r["ticket_job"], r["last_run"]["status"]) == ("unrecorded", stuck.id, "running"), r
+    assert "ticket_job" not in server_app["client"].get(f"/admin/api/macro/news/stats?seq={out2[0]}").get_json()
+
+    # 任务体根本没跑的两种情形(库被占着): 任务表的行就没建起来 / 行建起来了、但紧接着的提交就失败了 —
+    # 都要说「没跑成」, 不能说成「跑完了只是没收尾」(第六轮评审查出来: 第五轮的修复把这两种情形也说成了跑完了)
+    seen2 = []
+
+    def fn2(append):
+        seen2.append(1)
+        return 0
+    for allow_first in (False, True):                    # 第一次提交(建任务行)允不允许成功
+        out_n, budget = [], {"left": 1 if allow_first else 0}
+
+        def commit2(self):
+            if budget["left"] <= 0:
+                raise RuntimeError("database is locked")
+            budget["left"] -= 1
+            real_commit(self)
+        J.enqueue("news_inc", fn2, target=f"没跑成{allow_first}", seq_out=out_n)
+        with monkeypatch.context() as m:
+            m.setattr(Session, "commit", commit2)
+            run()
+        assert seen2 == [], "任务体不该被执行"
+        assert J.ticket(out_n[0]) is None, f"任务体没跑(建行的提交{'成功' if allow_first else '失败'}): 要说没跑成, 不能说成跑完了"
 
     # 请求线程查状态的两步之间, 工作线程恰好把这个任务从排队改成在跑(先登记「起跑了」, 再改登记簿): 不能回成「没跑」
     out4 = []
@@ -991,6 +1019,7 @@ def test_ticket_of_a_job(server_app, monkeypatch):
         assert J.ticket(out4[0]) is None, "查的这一刻被挤出去: 回空, 不抛异常"
     J._queue_log.clear()                                          # 服务重启: 内存里的队列和登记都没了
     J._seq_jobs.clear()
+    J._unrecorded.clear()
     assert J.ticket(seq_out[0]) is None and J.ticket(out2[0]) is None and J.ticket(late[0]) is None
 
 
@@ -1058,8 +1087,8 @@ def test_queue_log_is_read_from_a_copy_while_other_threads_append(server_app, mo
                 started.set()
     t = threading.Thread(target=appender, daemon=True)
     t.start()
-    assert started.wait(10), "追加线程没起来"
     try:
+        assert started.wait(10), "追加线程没起来"                       # 放在 try 里: 等不到也要把线程停掉、把队列排空
         for calls in range(1, 3001):                                # 按轮数跑够, 不卡时间: 机器再忙也只是慢, 不会误报
             assert len(J.queue_snapshot()) == 40, "登记簿一直是满的: 筛出来应当是 40 条"
             J.enqueue("noop", lambda append: 0, target=f"x{calls}")     # 队列满了之后它在去重那一步就返回, 照样要扫一遍登记簿

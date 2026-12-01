@@ -439,13 +439,23 @@ function test(name, fn) { out.push((async () => {
     assert(card(P) === shown(AFTER().sources) && P.els.btnNewsInc.disabled === false);
   });
 
-  test('任务跑完了, 但结果没能记进任务表(收尾落库失败): 如实说、把卡片换成库里的现状 — 不说「没有跑」, 也不叫用户再点一次', async () => {
-    const P = open({stats: [BEFORE(), withTicket(AFTER(), 'unrecorded')]});
+  test('任务跑完了, 但结果没能记进任务表(收尾落库失败): 如实说、把卡片换成库里的现状 — 任务表里那一行还停在「运行中」, 卡片上要写「已结束」, 不写「运行中」', async () => {
+    const stuck = {id: 572, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: []};   // 任务表里那一行的真实样子
+    const P = open({stats: [BEFORE(), withTicket(Object.assign(AFTER(), {last_run: stuck, ticket_job: 572}), 'unrecorded')]});
     await P.settle();
     await P.click();
     await P.until(() => msg(P).startsWith('⚠') || P.els.btnNewsInc.disabled === false, '这次的结论', 8000);
     assert(msg(P) === UNRECORDED && P.els.btnNewsInc.disabled === false, msg(P));
     assert(card(P) === shown(AFTER().sources) && P.nStats() === 2, `卡片要是库里的现状: ${card(P)}`);
+    assert(P.els.newsLast.textContent === '最近拉取: 11-29 23:39 · 最近入库: 11-29 23:39\n上次增量 11-29 23:39 · 已结束(结果没记进任务表)',
+      JSON.stringify(P.els.newsLast.textContent));
+    // 这之后别的增量任务正在跑(不是这一条): 照常写「运行中」
+    const other = {id: 573, status: 'running', rc: null, at: RUN_DONE.at, duration: null, detail: []};
+    const Q = open({stats: [BEFORE(), withTicket(Object.assign(AFTER(), {last_run: other, ticket_job: 572}), 'unrecorded')]});
+    await Q.settle();
+    await Q.click();
+    await Q.until(() => msg(Q) === UNRECORDED, '这次的结论', 8000);
+    assert(Q.els.newsLast.textContent.endsWith('上次增量 11-29 23:39 · 运行中'), JSON.stringify(Q.els.newsLast.textContent));
   });
 
   test('服务重启过(排队的任务是内存里的, 丢了): 下一次查询就如实说「没有跑」, 请再点一次 — 不干等 15 分钟', async () => {

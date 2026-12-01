@@ -791,7 +791,7 @@ loadSkPool();
 // D1-28 N1: 宏观新闻抓取卡
 // 卡片上的数字在「任务真的结束」之后才刷新。原先固定在点击后第 20 秒刷新一次: 任务要 20 ~ 30 秒(三路快讯是最后才写库的),
 // 刷新的时候数据还没进库, 看起来就像没拉到(2026-11-28 实测), 而且之后再也不刷新; 任务日志里也只有一句没有数字的「完成」。
-function newsRender(d) {
+function newsRender(d, doneId) {                   // doneId: 跑完了但没收进任务表的那一个任务(任务表里它还停在「运行中」)
   const srcs = d.sources || [];                     // 列表: 顺序就是卡片上的顺序(官方宏观在前)
   const r = d.last_run;
   $('newsStat').textContent = d.total ? `共 ${d.total} 条` : '暂无数据';
@@ -805,7 +805,8 @@ function newsRender(d) {
   if (d.last_fetch) last += (last ? ' · ' : '') + `最近入库: ${cut(d.last_fetch)}`;
   if (!last) last = '还没抓取过';
   if (r) {
-    const st = r.status === 'running' ? '运行中' : r.status === 'done' ? '成功' : '失败';
+    const st = r.status === 'running' ? (r.id === doneId ? '已结束(结果没记进任务表)' : '运行中')
+                                      : r.status === 'done' ? '成功' : '失败';
     last += `\n上次增量 ${r.at.slice(5)} · ${st}${r.duration != null ? `(${Math.round(r.duration)} 秒)` : ''}`;
     if ((r.detail || []).length) last += '\n' + r.detail.join('\n');
   }
@@ -852,8 +853,8 @@ async function newsWait(posted, seq) {
           if ($('newsMsg').textContent !== hint) $('newsMsg').textContent = hint;
           continue;
         }
-        if (t === 'unrecorded') {                 // 跑完了, 但结果没能记进任务表(收尾落库失败): 别说它「没有跑」
-          newsRender(d);
+        if (t === 'unrecorded') {                 // 跑完了, 但结果没能记进任务表(收尾落库失败): 别说它「没有跑」,
+          newsRender(d, d.ticket_job);            // 卡片上那一行也别照着任务表写「运行中」
           $('newsMsg').textContent = '⚠ 这次拉取跑完了, 但结果没能记进任务表(多半是当时库被占着); 上面的数字是库里的现状';
           return;
         }
