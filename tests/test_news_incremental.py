@@ -816,7 +816,8 @@ def test_news_stats_include_the_last_pull(server_app, db):
     from server.models import Job
     c = server_app["client"]
     r = c.get("/admin/api/macro/news/stats").get_json()
-    assert r == {"sources": [], "total": 0, "last_fetch": None, "last_pull": None, "last_run": None}
+    assert r == {"sources": [], "total": 0, "last_fetch": None, "last_pull": None, "last_run": None,
+                 "live": {"running": False, "queued": False}}
     with server_app["app"].app_context():
         _db.session.add(Job(kind="news_inc", target="宏观新闻·增量", trigger="manual", status="done", rc=0, duration_s=28.3,
                             started_at=dt.datetime(2026, 11, 30, 2, 26, 28),
@@ -852,6 +853,17 @@ def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app,
     assert isinstance(seq, str) and re.fullmatch(r"[0-9a-f]+-\d+", seq), seq
     assert c.get(f"{stats}?seq={seq}").get_json()["ticket"] == "queued"
     assert "ticket" not in c.get(stats).get_json()                # 没带序号: 不多这一项
+    # live: 内存登记簿里的实况 — 这一类任务此刻在跑 / 排着队(任务表要等任务建了行才有; 页面靠它决定被拒之后等不等)
+    live = c.get(stats).get_json()["live"]
+    assert live == {"running": False, "queued": True}, live
+    prop = {"seq": 0, "kind": "repair", "target": "别的任务", "trigger": "manual", "at": "", "state": "running"}
+    J._queue_log.append(prop)                                     # 别的种类的任务在跑(只往登记簿里放一条, 不进队列): 不算到这一类头上
+    live = c.get(stats).get_json()["live"]
+    assert live == {"running": False, "queued": True}, live
+    J._queue_log.remove(prop)                                     # 那个道具收掉, 不碍后面的事
+    J._set_log_state("news_inc", "宏观新闻·增量", "queued", "running")     # 工作线程取走了它, 任务表里还没建行
+    live = c.get(stats).get_json()["live"]
+    assert live == {"running": True, "queued": False}, live
     other = f"0-{seq.partition('-')[2]}"                          # 别的进程发的、同号的凭据: 不认
     assert c.get(f"{stats}?seq={other}").get_json()["ticket"] is None
 
@@ -860,6 +872,7 @@ def test_news_fetch_returns_a_ticket_and_stats_say_what_became_of_it(server_app,
             J._execute(J._q.get_nowait())
     run_queued()
     assert c.get(f"{stats}?seq={seq}").get_json()["ticket"] == "done"
+    assert c.get(stats).get_json()["live"] == {"running": False, "queued": False}
 
     def boom(path=None, backfill=True):
         raise RuntimeError("模拟: 断网")
@@ -1287,4 +1300,4 @@ def test_news_card_waits_for_the_job_and_shows_its_result():
     assert r.returncode == 0, "新闻卡的行为测试失败:\n" + out[-3000:]
     n = len(re.findall(r"(?m)^\s+test\(", (REPO / "tests" / "data_news_card.js").read_text(encoding="utf-8")))
     # 条数写死(不是只卡下限): 删掉用例时这里先发现
-    assert n == 29 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]
+    assert n == 31 and f"ALL TESTS PASS passed {n} failed 0" in out, out[-600:]

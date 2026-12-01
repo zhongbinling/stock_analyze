@@ -1015,6 +1015,7 @@ def api_macro_news_stats():
     unrecorded = jobs.unrecorded_ids()          # 跑完了但没收进任务表的那几个(任务表里还停在「运行中」)。
                                                # 这两样都先读、再读下面的数字: 任务是先提交数据、后把自己记成「已结束」的,
                                                # 反过来的话正好跨在收尾那一下的请求会回「已结束 + 旧数字」
+    out["live"] = jobs.live_state("news_inc")   # 这一类任务此刻在内存里正在跑 / 排着队(页面入队被拒后靠它决定等不等)
     p = FN.MACRO_DB
     if p.exists():
         con = sq.connect(f"file:{p.as_posix()}?mode=ro", uri=True)

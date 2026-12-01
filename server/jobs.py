@@ -280,10 +280,21 @@ def _note_unrecorded(seq, job_id):
         _unrecorded.popitem(last=False)
 
 
+def live_state(kind):
+    """内存登记簿里的实况: 这一类任务此刻有没有正在跑的 / 排着队的。
+    页面入队被拒之后靠它决定等不等 — 任务表要等任务建了行才有记录(建行的那次提交要是赶上库被占着, 会晚几秒),
+    所以「正在跑」得以登记簿为准, 不能只看任务表"""
+    state = {"running": False, "queued": False}
+    for e in _log_entries():
+        if e.get("kind") == kind and e.get("state") in state:
+            state[e["state"]] = True
+    return state
+
+
 def unrecorded_ids():
     """跑完了但没能记进任务表的那几个任务在任务表里的编号 — 页面接口拿它把卡片上那一行(任务表里还停在「运行中」)
-    如实地标成「已结束」。先 list() 一步取完: 这是请求线程在读, 工作线程可能正在往里记"""
-    return set(list(_unrecorded.values()))
+    如实地标成「已结束」"""
+    return set(_unrecorded.values())
 
 
 def queue_snapshot() -> list:
