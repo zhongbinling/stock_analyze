@@ -78,6 +78,23 @@ def is_trading_day_today() -> bool:
     return latest_index_date() == time.strftime("%Y-%m-%d")
 
 
+def prev_trading_day(day: str):
+    """day('YYYY-MM-DD')之前最近的一个开市日('YYYY-MM-DD') — 只看交易日历里 day 之前的记录, day 本身开不开市不影响。
+    没有日历库 / 之前没有记录到的开市日 → None"""
+    con = _conn()
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT MAX(cal_date) FROM calendar WHERE is_open=1 AND cal_date<?",
+                          (str(day).replace("-", ""),)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    got = row[0] if row else None
+    return f"{got[:4]}-{got[4:6]}-{got[6:]}" if got else None
+
+
 def _stale_days(last: str) -> int:
     """最新数据距今天数(粗略, 用于健康度)"""
     if not last:

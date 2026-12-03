@@ -78,8 +78,9 @@
   <h2>宏观新闻抓取 <span class="hint" id="newsStat">加载中…</span></h2>
   <p class="hint">macro.db·news_raw 轻量标题层 — tushare major_news(官方宏观, 2018起深史) + 三路快讯(东财 / 新浪 / 同花顺);
     正文由AI分析阶段按需重查; 抓取与分析解耦(D1-28 N1)。<br>
-    「增量拉取」取近 3 日的官方宏观和三路快讯的最新一页(东财 200 条, 新浪 / 同花顺各 20 条), 一般 20 ~ 30 秒:
-    任务结束后这里的数字才刷新, 每个来源新增了多少、到哪一天写在下面。</p>
+    「增量拉取」取近 3 日的官方宏观和三路快讯, 一般 20 ~ 30 秒: 快讯从最新一页往前翻到接上库里已有的为止(两次拉取之间
+    超过一页的也补齐; 接口只留最近若干条, 更早的补不回来), 每隔几天还把最近的快讯重新取一遍(补回翻页时交界处漏掉的) —
+    这两种情况要几分钟。任务结束后这里的数字才刷新, 每个来源新增了多少、到哪一天写在下面。</p>
   <div class="row-flex" style="gap:10px;flex-wrap:wrap">
     <span class="hint" id="newsDetail">--</span>
     <button class="btn primary" id="btnNewsInc">增量拉取</button>
@@ -837,7 +838,7 @@ async function newsWait(posted, seq) {
       if (posted) $('newsMsg').textContent = '⏳ 已入队, 但认不出这一次的任务(接口没回序号); 结束后点页面上的「刷新」';
       return;                          // 入队被拒: 原因已经在按钮旁(click 的 catch 里), 照原样留着
     }
-    if (posted) $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+    if (posted) $('newsMsg').textContent = '⏳ 已入队, 一般 20 ~ 30 秒(要补缺口时几分钟); 结束后这里的数字会自动刷新';
     for (let i = 0; i < 450; i++) {                  // 每 2 秒看一次, 最多等 15 分钟
       if (posted || i) await newsSleep(2000);       // 入队被拒时第一次不等: 那个任务已经在跑 / 排队了, 立刻按它的实况说话
       let d;
@@ -845,9 +846,9 @@ async function newsWait(posted, seq) {
       catch (e) { continue; }                        // 这一轮没取到, 下一轮再看
       const t = d.ticket;
       if (t === 'queued' || t === 'running') {       // 还没完: 按钮旁如实说是排在别的任务后面, 还是已经在拉
-        const hint = t === 'queued' ? (posted ? '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒'
+        const hint = t === 'queued' ? (posted ? '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒(要补缺口时几分钟)'
                                              : '⏳ 同一个任务排在队列里; 轮到它跑完后这里的数字会自动刷新')
-                                    : (posted ? '⏳ 正在拉取, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新'
+                                    : (posted ? '⏳ 正在拉取, 一般 20 ~ 30 秒(要补缺口时几分钟); 结束后这里的数字会自动刷新'
                                              : '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新');
         if ($('newsMsg').textContent !== hint) $('newsMsg').textContent = hint;
         continue;

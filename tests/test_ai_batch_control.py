@@ -48,6 +48,82 @@ def test_analyze_batch_newest_first(tmp_path, monkeypatch):
     assert left == {"2018历史新闻甲", "2018历史新闻乙"}   # 历史留待后续批次
 
 
+# ── 补缺口打开之后(2026-12-02): 最近 7 天的待分析行按来源轮着挑 ──
+
+def _ai_db(tmp_path, monkeypatch, rows):
+    """建库、放进 rows [(来源, 发布时间, 标题)]; 模型换成替身(记下分析了哪些标题)。→ (analyze_batch 的关键字参数, 被分析的标题)"""
+    import ai_client
+    db = tmp_path / "macro.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db))
+    con.execute("""CREATE TABLE news_raw(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT, pub_time TEXT,
+      title TEXT, url TEXT, content TEXT, fetched_at TEXT)""")
+    AN.ensure_tables(con)
+    con.executemany("INSERT INTO news_raw(src,pub_time,title) VALUES(?,?,?)", rows)
+    con.commit()
+    con.close()
+    done = []
+    monkeypatch.setattr(ai_client, "analyze_news",
+                        lambda *a, **kw: done.append(a[3]) or
+                        {"level": 2, "type": "政策", "impact": "t", "direction": "中性"})
+    monkeypatch.setattr(AN, "_is_paused", lambda: False)
+    monkeypatch.setattr(AN, "_recent_cut", lambda: "2026-11-24 00:00:00")
+    return {"db_path": db, "cfg": {"base_url": "http://x", "model": "m", "api_key": "", "enabled": True}}, done
+
+
+def _by_source(when, n=3, start="2026-11-30 20:00:00"):
+    """某个来源 n 条: 从 start 起每往前一小时一条"""
+    import datetime as dt
+    t0 = dt.datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
+    return [(when, (t0 - dt.timedelta(hours=k)).strftime("%Y-%m-%d %H:%M:%S"), f"{when}-{k}") for k in range(n)]
+
+
+def test_recent_items_are_picked_by_taking_turns_between_sources(tmp_path, monkeypatch):
+    """三路快讯全补之后新浪一天近 2000 条: 只按「最新优先」挑, 每次那一批会被新浪一个来源占满, 东财 / 同花顺 /
+    官方宏观一条也轮不到。最近 7 天里的待分析行按来源轮着挑(每个来源里新的在前; 官方宏观先)"""
+    rows = []
+    for src in ("sina_flash", "em_flash", "ths_flash", "major_news"):
+        rows += _by_source(src)
+    kw, done = _ai_db(tmp_path, monkeypatch, rows)
+    r = AN.analyze_batch(4, **kw)
+    assert r["analyzed"] == 4 and done == ["major_news-0", "em_flash-0", "ths_flash-0", "sina_flash-0"]
+    r = AN.analyze_batch(8, **kw)
+    assert r["analyzed"] == 8 and done[4:] == ["major_news-1", "em_flash-1", "ths_flash-1", "sina_flash-1",
+                                               "major_news-2", "em_flash-2", "ths_flash-2", "sina_flash-2"]
+    assert r["pending"] == 0 and r["done"] == 12
+
+
+def test_the_pick_order_uses_the_source_names_defined_in_fetch_news():
+    """轮着挑的名单用的是 fetch_news 里定义的来源名, 不是这里另写的一套字面量 — 那边改了名、加了来源, 这边跟着变
+    (评审提出: 写死字面量的话, 改了名会悄悄落到「不在名单里」那一档, 排到最后、不报错)"""
+    import fetch_news as FN
+    assert AN.PICK_ORDER == (FN.SRC_MN, FN.SRC_EM, FN.SRC_THS, FN.SRC_SINA)
+    assert set(AN.PICK_ORDER) == {FN.SRC_MN, *FN.FLASH}, "抓取链的每一个来源都在名单里"
+
+
+def test_unused_turns_go_to_the_other_sources(tmp_path, monkeypatch):
+    """某个来源最近没有那么多待分析的: 它空出来的位置别的来源接着用"""
+    kw, done = _ai_db(tmp_path, monkeypatch,
+                      _by_source("sina_flash", 10) + _by_source("em_flash", 1) + _by_source("major_news", 1))
+    AN.analyze_batch(6, **kw)
+    assert done == ["major_news-0", "em_flash-0", "sina_flash-0", "sina_flash-1", "sina_flash-2", "sina_flash-3"]
+
+
+def test_old_backlog_waits_until_nothing_recent_is_left(tmp_path, monkeypatch):
+    """7 天前的积压不参与轮换: 最近 7 天的待分析行比一批还多的时候, 历史一条也轮不到(和以前一样);
+    最近的全挑完了、名额还有富余, 才轮到历史 — 还是最新的先"""
+    old = [("major_news", "2026-11-20 09:00:00", "上周的官方"), ("em_flash", "2026-10-01 09:00:00", "上月的东财"),
+           ("major_news", "2018-06-01 09:00:00", "2018历史新闻")]
+    kw, done = _ai_db(tmp_path, monkeypatch, _by_source("sina_flash", 120) + old)
+    r = AN.analyze_batch(100, **kw)
+    assert r["analyzed"] == 100 and not any(t in done for t in ("上周的官方", "上月的东财", "2018历史新闻"))
+    done.clear()
+    kw, done = _ai_db(tmp_path / "b", monkeypatch, _by_source("sina_flash", 2) + old)
+    r = AN.analyze_batch(5, **kw)
+    assert done == ["sina_flash-0", "sina_flash-1", "上周的官方", "上月的东财", "2018历史新闻"] and r["pending"] == 0
+
+
 # ── API: limit参数 ──
 
 def _post_and_pull(server_app, body):

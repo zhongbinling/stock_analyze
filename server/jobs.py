@@ -164,14 +164,27 @@ def ensure_worker(app):
     threading.Thread(target=_worker_loop, args=(app,), daemon=True, name="sa-jobs").start()
 
 
+_executing = {"kind": None}         # 工作线程正在执行的是哪一种任务(补排重试的时候要看, 见 _rearm_update_retry)
+
+
+def _run_item(app, item):
+    """工作线程执行一个任务: 记下正在执行的是哪一种 — 更新链跑完了、登记簿里那一条已经是 done, 到重试判定做完之间有个空档,
+    那时候调度线程来补排重试会把它当成「重试丢了」"""
+    _executing["kind"] = item["kind"]
+    try:
+        with app.app_context():
+            _execute(item)
+    finally:
+        _executing["kind"] = None
+
+
 def _worker_loop(app):
     while True:
         item = _q.get()
         while _paused["on"]:                   # 暂停: 挂起取件(已出队的这条照跑)
             time.sleep(2)
         try:
-            with app.app_context():
-                _execute(item)
+            _run_item(app, item)
         except Exception as e:                 # noqa: BLE001
             # D1-30r: worker线程不可死 — _execute抛错(DB提交失败等)曾直接
             # 杀线程且无日志, 整个任务队列从此停摆(后续任务永queued)
@@ -191,6 +204,8 @@ _MISSING = object()
 _seq_jobs = collections.OrderedDict()          # 入队序号 → 任务表里的编号(起跑时登记; 行还没建成的那一下是 None, 没跑成是 -1)
 _unrecorded = collections.OrderedDict()        # 入队序号 → 任务表里的编号: 任务体跑完了, 但收尾没能记进任务表(那一行停在「运行中」)
 _UNRECORDED_KEEP = 100                         # 这张表最多记这么多笔(每次收尾失败多一笔)
+_pending_close = collections.OrderedDict()     # 任务表编号 → (状态, 返回码, (用时, 结束时刻), 日志): 跑完了(或者没跑成)但结果两次都
+_PENDING_KEEP = 100                            # 没能记进任务表的那几行, 等着库能写了补记(见 _close_pending); 最多记这么多笔
 _TAIL_RETRY_WAIT = 1.0                         # 任务收尾落库失败后, 隔多少秒再记一次(库被占着多半是转瞬的事)
 _SEQ_KEEP = 400                                # 最多记这么多近期序号(页面一次最多查 15 分钟, 远用不完)
 _paused = {"on": False}                        # 暂停: worker挂起取件(排队可见不丢)
@@ -227,11 +242,13 @@ def enqueue(kind, fn, target="", trigger="manual", _force=False, seq_out=None):
         return False, "任务队列已满(20), 请稍后再试"
     seq = next(_q_seq)
     item = {"kind": kind, "fn": fn, "target": target, "trigger": trigger, "seq": seq}
-    _q.put(item)
+    # 先登记、再放进队列: 工作线程守在队列上, 放进去的那一下它就可能醒了 — 登记在后的话, 任务都起跑了登记簿里还没有那一条,
+    # 「排队 → 在跑」「在跑 → 完成」两条流转都找不到它, 这一笔永远停在「排队」: 同一种任务从此入不了队, 页面查状态也一直说在排队
     _queue_log.append({"seq": seq, "kind": kind, "target": target,
                        "trigger": trigger,
                        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                        "state": "queued"})
+    _q.put(item)
     if seq_out is not None:                      # 把这一次的凭据交给调用方: 页面凭它认「哪一个任务才是我这次入队的」(见 ticket)
         seq_out.append(f"{_BOOT}-{seq}")
     return True, "已加入队列"
@@ -251,7 +268,9 @@ def ticket(t):
     "queued" 还在排队 / "running" 在跑 / "done" | "fail" 跑完了 / "unrecorded" 跑完了但收尾没能记进任务表 /
     None = 这个任务在本进程里没跑成、任务表里也没有它的记录(多半是服务重启过: 排队的任务是内存里的, 重启就丢了;
     起跑了但任务表里的行没建成, 也是 None; 不是本进程发的凭据同样不认)。
-    任务表里有它的记录、只是任务体还没轮到执行库就出错了的: 那一行照常记成「失败」(日志里有经过), 回 "fail"。
+    任务表里有它的记录、只是任务体还没轮到执行库就出错了的: 收尾记进去了 → 那一行照常记成「失败」(日志里有经过), 回 "fail";
+    收尾也没能记进去的 → None(等于没跑成。那一行等库能写了会补记成「失败」, 这里的答复不变: 页面早就按「没有跑」收尾了,
+    叫用户再点一次是对的)。
     给页面认「哪一个任务才是我这次入队的」用 — 入队接口把凭据回给页面, 页面查状态时带上它。
     靠它而不是靠时间或页面记的编号: 凭据是这一个进程发给这一次入队的, 不会认错。
     先看登记簿里是不是还排着队, 再看登记: 工作线程是先登记「起跑了」、再去改登记簿的 —
@@ -285,9 +304,9 @@ def _note_unrecorded(seq, job_id):
 
 
 def unrecorded_ids():
-    """跑完了但没能记进任务表的那几个任务在任务表里的编号 — 页面接口拿它把卡片上那一行(任务表里还停在「运行中」)
-    如实地标成「已结束」"""
-    return set(_unrecorded.values())
+    """任务其实已经结束了、任务表里却还停在「运行中」的那几个任务在任务表里的编号 — 页面接口拿它把卡片上那一行
+    如实地标成「已结束」。两种都在内: 任务体跑完了只是没收尾的, 和任务体没跑成、连「失败」都没记进去的"""
+    return set(_unrecorded.values()) | set(_pending_close)
 
 
 def queue_snapshot() -> list:
@@ -385,6 +404,11 @@ def _execute(item):
       残留running条目会把同键入队死锁到重启;
     - 任何DB层异常不外泄杀worker(循环另有兜底), 任务行收尾失败只打日志"""
     from server.models import Job
+    try:
+        if _pending_close:                           # 前面有任务跑完了、结果却没能记进任务表: 库多半已经能写了, 先补记上
+            _close_pending()
+    except Exception as e:                           # noqa: BLE001   它里面碰库的都兜着, 本不该走到这儿; 真走到了也不能搭上这一个任务:
+        print(f"[jobs] ⚠ 起跑前补记前面任务的结果时出错: {e}")  # 下面登记簿的那一条还没从「排队」改成「在跑」, 冲出去就永远留在「排队」里
     seq = item.get("seq")
     if seq is not None:                        # 页面凭序号查这个任务(见 ticket): 先记下「起跑了」, 任务表里的行建成后再记编号
         _seq_jobs[seq] = None
@@ -422,9 +446,16 @@ def _execute(item):
         rc = int(item["fn"](append) or 0)
     except Exception as e:  # noqa: BLE001
         try:
+            db.session.rollback()                  # 建任务行 / 记日志的那次提交要是失败了, 会话停在「要回滚」的状态: 先清掉。
+        except Exception:                          # noqa: BLE001   不然后面一碰库就抛 — 重试判定会被它自己的兜底吞掉
+            pass
+        try:
             append(f"! 异常: {type(e).__name__}: {e}")
         except Exception:                                    # noqa: BLE001
-            pass                 # 报错append也炸(DB故障): 不再向外抛
+            try:
+                db.session.rollback()                 # 这一行也没记进去(库还被占着): 会话又停在「要回滚」的状态 — 不清掉的话,
+            except Exception:                          # noqa: BLE001   下面收尾的第一次提交连库都不碰就抛, 只能靠第二次
+                pass                 # 报错append也炸(DB故障): 不再向外抛
         rc = 1
     finally:
         _set_log_state(item["kind"], item["target"], "running", "done")   # 必终结: 去重死锁防线(纯内存操作不炸)
@@ -443,6 +474,11 @@ def _execute(item):
                     if ran:                                     # 任务体跑过了、只是没收尾(先记这一笔, 见 _note_unrecorded)
                         _note_unrecorded(seq, jid)
                     _seq_jobs[seq] = -1                         # 任务体没跑过 = 没跑成
+                # 「等着补记」的这一笔最后才记: 调度线程随时可能来补记(_close_pending), 补完会回头改上面两笔 —
+                # 这一笔先记、上面两笔记在后的话, 夹在中间被补记掉, 上面两笔就永远留着了(查状态一直说「没收尾」)
+                _pending_close[jid] = ("done" if rc == 0 else "fail", rc, end, "\n".join(lines))   # 等库能写了补记(见 _close_pending)
+                while len(_pending_close) > _PENDING_KEEP:
+                    _pending_close.popitem(last=False)
     if job is not None and item["kind"] == "update":
         _post_update_check(item, rc, job)      # D1-10 A1: 失败重试判定
 
@@ -481,33 +517,116 @@ def _close_row_again(job, item, lines, rc, end):
         return False
 
 
+def is_finished(jid) -> bool:
+    """任务表里还停在「运行中」的这一行, 任务其实早就结束了(结果没能记进任务表, 等着补记)— 页面上各处「运行中」
+    都别把它当成在跑(routes_admin._running_jobs 是各处共用的一处)"""
+    return jid in _pending_close
+
+
+def finished_as(jid):
+    """这一行的真实状态: 任务结束了、只是结果没能记进任务表的那一行 → "done" | "fail"(补记的时候就是照它写的);
+    别的行 → None(照任务表说)"""
+    got = _pending_close.get(jid)
+    return got[0] if got else None
+
+
+def _close_pending() -> int:
+    """把「跑完了(或者没跑成)、结果却两次都没能记进任务表」的那几行补记上 — 等库能写了之后。
+    时机: 下一个任务起跑之前(_execute)、调度器每 5 分钟同步的时候(_safe_sync)。不补的话它们在任务中心里
+    一直显示「运行中」, 更新 / 补全按钮被禁用到服务重启。用时和结束时刻用的是任务体跑完那一刻记下来的那一对。
+    → 这次记进去的行数"""
+    from server.models import Job
+    done = 0
+    for jid in list(_pending_close):                   # 读一份拷贝: 别的线程(调度器 / 工作线程)可能正在往里记
+        got = _pending_close.get(jid)                  # 抄下编号之后它可能已经被另一个线程补完、拿走了: 那就跳过这一行。
+        if got is None:                                # 去取一个已经没了的会炸, 炸了会被当成「库还被占着」, 这一趟剩下的行全都不补
+            continue
+        status, rc, end, log = got
+        try:
+            row = db.session.get(Job, jid)
+            if row is not None and row.status == "running":
+                _stamp_tail(row, rc, end)
+                row.log = log + f"\n[{utcnow_str()}] ⚠ 收尾当时没能记进任务表(库被占着), 这一行是事后补记的"
+                db.session.commit()
+                print(f"[jobs] ✓ 任务收尾事后补记进去(任务 {jid}: {status})")
+        except Exception as e:                                # noqa: BLE001
+            try:
+                db.session.rollback()
+            except Exception:                                 # noqa: BLE001
+                pass
+            print(f"[jobs] ⚠ 补记任务结果还是不行(任务 {jid}): {e}")
+            break                                     # 库还被占着: 别的行也一样, 下次再试
+        _pending_close.pop(jid, None)
+        for seq, k in list(_unrecorded.items()):      # 任务体跑完了的那一些: 结果记进去了, 查状态照任务表说
+            if k == jid:
+                _seq_jobs[seq] = jid                 # 先改登记表、再去掉「跑完了只是没收尾」那一笔(顺序同 _note_unrecorded):
+                _unrecorded.pop(seq, None)           # 反过来的话, 夹在中间来查的那一下两头都查不到, 会说「没跑成」
+        done += 1
+    return done
+
+
 # ---------------------------------------------------------------- 子进程执行
+
+def _update_cron_spec() -> dict:
+    """定时更新的时刻(设置里的 update_cron, 工作日)。_sync_cron_jobs 登记它、_retry_due 看「今天还有没有」用的是同一份"""
+    h, m = _parse_hhmm(get_setting("update_cron"), 16, 35)
+    return dict(hour=h, minute=m, day_of_week="mon-fri")
+
+
+def _retry_due(now: datetime):
+    """这次更新没成, 自动重试排在什么时候; None = 不另排(今天晚些时候的定时更新就是重试)。
+    平时: 半小时后。那个时刻落在交易日的交易时段里(含开盘前 _CATCH_UP_LEAD 分钟)就不在盘中跑抓取链 —
+    今天还有一次定时更新(auto_update 开着、时刻还没到)的话不用另排: 那一趟本来就是一整条链, 跑完照样判;
+    另排到 15:06 的话收盘刚一分钟, 盘后晚间才发布的数据还没出来, 白跑一趟还占掉一次重试机会。
+    收盘之后、定时更新之前没成的(比如 15:10、16:20)同理: 半小时后另跑一趟, 和一个多小时后的定时更新是重复的, 也等它 —
+    哪怕半小时后的那个时刻已经落在定时更新之后(16:20 没成 → 16:50): 那时候定时更新那一趟正在跑, 另排的重试也入不了队。
+    (夜里和凌晨没成的不等: 上一天的数据这时候该到了, 等到 16:35 就晚了一天 — 半小时后就重试)
+    没有定时更新可等(定时更新关着 / 今天的时刻已经过了): 排在盘中的挪到当天 15:06, 其余就是半小时后"""
+    when = now + timedelta(minutes=30)
+    nxt = _next_trigger(_update_cron_spec(), now) if get_setting("auto_update") == "1" else None
+    if nxt is not None and nxt.date() == now.date() and (
+            _intraday(when) or when >= now.replace(hour=15, minute=5, second=0, microsecond=0)):
+        return None                                  # 今天的定时更新还没跑, 半小时后的重试落在盘中, 或者落在收盘之后: 等它
+    return now.replace(hour=15, minute=6, second=0, microsecond=0) if _intraday(when) else when
+
 
 def _post_update_check(item, rc, job):
     """D1-10 A1: 更新完成后判定是否需要 +30min 自动重试(最多3次)。
 
-    判定: 今日为交易日 且 mood_raw 最新 < 今日(数据没跟上) → 视为失败。
-    成功或非交易日 → 清零重试计数。
+    判定: 今日为交易日 且 mood_raw 最新 < 今天(数据没跟上) → 视为失败。
+    交易日收盘(15:05)之前不算失败: 今天的行情数据要等收盘之后才有 — 过了午夜才补跑上一天的更新链时
+    就是这种情形(2026-12-02 起), 按失败去排重试只会白跑三趟。但上一个交易日的得跟上: 补跑一趟下来它还缺着,
+    这一趟就白跑了(说不出上一个是哪天 — 没有交易日历 — 的时候不判)。
+    成功或非交易日 → 清零重试计数、撤下还没到点的重试。盘中和收盘之后到定时更新之间的失败不另排重试, 等当天的定时更新(见 _retry_due)。
     """
     try:
         from server import market
-        from datetime import timedelta
-        ok = rc == 0 and (not market.is_trading_day_today()
-                          or (market._mood_latest() or "") >= time.strftime("%Y-%m-%d"))
+        now = _now()
+        latest = market._mood_latest() or ""
+        due = None                                   # 数据至少要跟上哪一天; None = 不看数据跟没跟上
+        if market.is_trading_day_today():
+            due = now.strftime("%Y-%m-%d") if now.strftime("%H:%M") >= "15:05" else market.prev_trading_day(now.strftime("%Y-%m-%d"))
+        ok = rc == 0 and (due is None or latest >= due)
         if ok:
             if get_setting("update_retry_n", "0") not in ("0",):
                 set_setting("update_retry_n", "0")
+            _cancel_update_retries()
             return
         if _scheduler is None:                      # D1-10r: 调度器未启用→重试不可能, 不计数
+            return
+        when = _retry_due(now)
+        if when is None:                            # 不计数: 等今天那次定时更新, 它跑完照常判
+            spec = _update_cron_spec()
+            print(f"[retry] 更新未完成; 不另排重试(盘中, 或者收盘之后到定时更新之前), 等今天 {spec['hour']:02d}:{spec['minute']:02d} 的定时更新")
             return
         n = int(get_setting("update_retry_n", "0") or 0)
         if n >= 2:                                  # 已重试2次 → 第3次总尝试后停
             print(f"[retry] 更新仍未完成(第{n + 1}次尝试), 停止重试")
             set_setting("update_retry_n", "0")
+            _cancel_update_retries("停止重试")       # 之前排下、还没到点的重试也撤掉: 不撤的话到点照样再跑一趟, 把循环重新点起来
             return
         set_setting("update_retry_n", str(n + 1))
         from apscheduler.triggers.date import DateTrigger
-        when = _now() + timedelta(minutes=30)
         _scheduler.add_job(
             lambda: enqueue("update", task_repair(7, "schedule"), trigger="schedule"),
             DateTrigger(run_date=when), id=f"update_retry_{n + 1}",
@@ -515,6 +634,52 @@ def _post_update_check(item, rc, job):
         print(f"[retry] 更新未完成(尝试{n + 1}/3), {when.strftime('%H:%M')} 自动重试")
     except Exception as e:  # noqa: BLE001
         print(f"[retry] 重试判定异常(不影响任务): {e}")
+
+
+def _cancel_update_retries(why="数据已跟上"):
+    """数据跟上了(或者已经决定停止重试): 还没到点的更新重试撤掉 — 不撤的话它到点还会再入队一趟更新链, 白跑半个多小时。
+    (排着的那个可能是上一趟失败时排的、之后用户手动更新成功了; 也可能是重启 / 休眠之后补排的)"""
+    if _scheduler is None:
+        return
+    for n in (1, 2):
+        if _scheduler.get_job(f"update_retry_{n}") is None:
+            continue
+        try:
+            _scheduler.remove_job(f"update_retry_{n}")
+        except Exception:                             # noqa: BLE001   查到它和撤它之间正好到点、被调度器拿去执行了: 没什么可撤的
+            continue
+        print(f"[retry] {why}, 撤下还没到点的更新重试(第 {n} 次)")
+
+
+def _rearm_update_retry(now: datetime = None):
+    """排着的更新重试丢了的时候, 把它接着排上(同步定时任务的时候调: 启动一次 + 每 5 分钟)。
+    重试是一次性的定时任务, 只在内存里; 计数 update_retry_n 留在库里。两种情形会把重试弄丢:
+    - 服务重启(2026-12-03 实际发生): 电脑一醒来就自动补跑更新链(见 _catch_up), 用户这时候重启服务把链打断,
+      30 分钟后的重试跟着没了 — 这一天剩下的步骤要到第二天 16:35 才补上;
+    - 到点之前电脑又睡过去了: 过了点的任务调度器直接丢掉(宽限只有 1 秒), 醒来之后没人重试。
+    怎么认「丢了」: 计数 > 0(上一次更新没成、重试排过), 调度器里却没有这个编号的任务, 也没有更新链在排队 / 在跑。
+    重试刚到点、它入队的那一趟还没跑完的时候计数也还是老样子 — 那时候不用管: 那一趟跑完 _post_update_check 会判。
+    那一趟刚跑完、判定还没做的空档里也一样(登记簿里那一条已经是 done 了): 工作线程正在执行更新链的时候不排。
+    同一趟同步里 _catch_up 已经补跑了更新链的话同理, 不排。
+    (别拿「本进程补排过哪个编号」来记: 补排的那一个要是又被睡过去了, 就永远不再补排了)
+    排在什么时候见 _retry_due(半小时后; 落在交易时段里的等当天的定时更新, 没有可等的才排到 15:06)。
+    → 排上的时刻; 没排 → None"""
+    if _scheduler is None:
+        return None
+    n = int(get_setting("update_retry_n", "0") or 0)
+    alive = _scheduler.get_job(f"update_retry_{n}") is not None or _waiting_in_queue(("update", "repair")) \
+        or _executing["kind"] == "update"           # 重试还排着 / 有更新链在排队、在跑、或者刚跑完还没判: 都不用管
+    if n <= 0 or alive:
+        return None
+    when = _retry_due(now or _now())
+    if when is None:
+        return None
+    from apscheduler.triggers.date import DateTrigger
+    _scheduler.add_job(
+        lambda: enqueue("update", task_repair(7, "schedule"), trigger="schedule"),
+        DateTrigger(run_date=when), id=f"update_retry_{n}", replace_existing=True)
+    print(f"[retry] 排下的更新重试(第 {n} 次)没跑成, {when.strftime('%m-%d %H:%M')} 接着重试")
+    return when
 
 
 def _run(cmd, append, cwd=CORE, env_extra=None):
@@ -1013,6 +1178,12 @@ def _safe_sync(app):
             _sync_cron_jobs(app)
     except Exception as e:  # noqa: BLE001
         print(f"[scheduler] 同步失败: {e}")
+    if _pending_close:                                # 有任务的结果没能记进任务表: 趁这次同步补记上(库多半已经能写了)
+        try:
+            with app.app_context():
+                _close_pending()
+        except Exception as e:  # noqa: BLE001
+            print(f"[scheduler] 补记任务结果失败: {e}")
 
 
 # -------------------------------------------- D1-33: 定时任务错过补跑
@@ -1095,11 +1266,18 @@ def _waiting_in_queue(kinds, target=None, target_not=None) -> bool:
 
 
 _caught_up = {}                     # jid → 已补跑过的触发时刻(进程内; 重启后由任务表重判)
+# 下一次定时运行离现在不到这么久就不补(等它); 更远的现在就补 — 哪怕当天还有一次。
+# 旧规则是「当天还有一次就不补」: 电脑一觉睡过午夜, 上一天 16:35 的更新链就被它拖到当天 16:35, 整整一天没有数据
+# (2026-12-01: 周一 16:35 被错过, 周二 00:26 醒来时「今天还会跑」; 用户 12-02 决定改掉)
+_CATCH_UP_SOON = timedelta(hours=2)
+_CATCH_UP_LEAD = 45                # 分钟: 交易日的交易时段开始前这么久就不补更新链了 — 它要跑半个多小时(任务表里近 60 次:
+                                   # 中位数 25 分钟、九成 39 分钟以内), 这会儿起跑会跑进盘中。旧规则「当天还有一次就不补」碰巧
+                                   # 把交易日整个早上都挡着; 换成两小时规则之后, 开盘前这一段得自己挡(评审提出)
 
 
 def _intraday(now: datetime) -> bool:
-    """now 是否落在交易日的交易时段(09:15~15:05)。此刻跑抓取链会把当日盘中
-    快照写成"已有数据"(THS池步骤对已有日跳过), 盘后不再重抓。
+    """now 是否落在「不该起跑抓取链」的时段: 交易日的交易时段(09:15~15:05), 外加开盘前 _CATCH_UP_LEAD 分钟。
+    此刻跑抓取链会把当日盘中快照写成"已有数据"(THS池步骤对已有日跳过), 盘后不再重抓。
     日历无该日记录时按工作日保守处理。"""
     if now.weekday() >= 5:
         return False
@@ -1117,11 +1295,11 @@ def _intraday(now: datetime) -> bool:
     except Exception:  # noqa: BLE001
         pass
     hm = now.hour * 60 + now.minute
-    return 9 * 60 + 15 <= hm < 15 * 60 + 5
+    return 9 * 60 + 15 - _CATCH_UP_LEAD <= hm < 15 * 60 + 5
 
 
 def _catch_up(jid, spec, fn, kinds, target, target_not, max_late_h,
-              skip_if_next_today, no_intraday, now):
+              skip_if_next_soon, no_intraday, now):
     """错过补跑判定; 满足则补跑一次并记入 _caught_up(同一触发时刻只补一次)。"""
     T = _last_trigger(spec, now)
     if (T is None or _caught_up.get(jid) == T
@@ -1131,10 +1309,10 @@ def _catch_up(jid, spec, fn, kinds, target, target_not, max_late_h,
     if max_late_h is not None and (now - T).total_seconds() > max_late_h * 3600:
         return                        # 过期太久(如晨报): 放弃, 等下一触发
     nxt = _next_trigger(spec, now)
-    # 当天稍后的定时运行会重新抓取并覆盖全部近端数据 → 不必现在补
-    if skip_if_next_today and nxt is not None and nxt.date() == now.date():
+    # 下一次定时运行就在眼前(两小时内)才不补, 等它; 更远的现在就补(当天还有一次也是, 见 _CATCH_UP_SOON)
+    if skip_if_next_soon and nxt is not None and nxt - now < _CATCH_UP_SOON:
         return
-    # 交易日盘中不跑抓取链(不受上一条限制 — 如定时时刻被改到已过去的时间):
+    # 交易时段内(和开盘前 _CATCH_UP_LEAD 分钟)不跑抓取链(不受上一条限制 — 如定时时刻被改到已过去的时间):
     # 盘中快照一旦写入就被当成当日终值; 15:05后的下一次同步再补
     if no_intraday and _intraday(now):
         return
@@ -1150,7 +1328,6 @@ def _sync_cron_jobs(app, now: datetime = None):
     au = get_setting("auto_update") == "1"
     ag = get_setting("auto_generate") == "1"
     bk = get_setting("backup_enabled") == "1"
-    uh, um = _parse_hhmm(get_setting("update_cron"), 16, 35)
     gh, gm = _parse_hhmm(get_setting("generate_cron"), 18, 0)
     bh, bm = _parse_hhmm(get_setting("backup_daily_cron"), 18, 35)
     wd, wh, wm = _parse_weekly(get_setting("backup_weekly_cron"))
@@ -1159,7 +1336,7 @@ def _sync_cron_jobs(app, now: datetime = None):
     pending = []
 
     def reg(jid, on, spec, fn, kinds, target=None, target_not=None,
-            max_late_h=None, skip_if_next_today=False, no_intraday=False):
+            max_late_h=None, skip_if_next_soon=False, no_intraday=False):
         """第一段只做登记(移除+重挂)。补跑判定留到第二段逐项容错:
         某一项判定出错(如DB锁)不能让排在后面的任务停在"已移除未重挂"。"""
         if _scheduler.get_job(jid):
@@ -1167,20 +1344,20 @@ def _sync_cron_jobs(app, now: datetime = None):
         if on:
             _scheduler.add_job(fn, CronTrigger(**spec), id=jid)
             pending.append((jid, spec, fn, kinds, target, target_not, max_late_h,
-                            skip_if_next_today, no_intraday))
+                            skip_if_next_soon, no_intraday))
 
     # 登记顺序 = 多项同时错过时的入队顺序: 先更新数据 → 再生成 → 最后备份
-    reg("daily_update", au, dict(hour=uh, minute=um, day_of_week=WF),
+    reg("daily_update", au, _update_cron_spec(),
         # D1-10 A2: 定时走缺口修复链(近1周扫描, 幂等单趟, 无缺口秒完成);
         # 手动[增量更新]按钮仍走 task_update(当天快速链)
         lambda: enqueue("update", task_repair(7, "schedule"), trigger="schedule"),
-        kinds=("update", "repair"), skip_if_next_today=True, no_intraday=True)
+        kinds=("update", "repair"), skip_if_next_soon=True, no_intraday=True)
     reg("stock_daily", True, dict(hour=19, minute=30),
         # 避雷针A5: 自选池夜间链(独立调度, 不挂repair长链 — 失败不拖累主链);
         # 回看窗口幂等覆盖, 无盘中快照锁定问题 → 不设盘中保护
         lambda: enqueue("stock_daily", task_stock_daily(False),
                         target="个股数据·日频", trigger="schedule"),
-        kinds=("stock_daily",), target="个股数据·日频", skip_if_next_today=True)
+        kinds=("stock_daily",), target="个股数据·日频", skip_if_next_soon=True)
     reg("stock_weekly", True, dict(hour=19, minute=35, day_of_week="fri"),
         lambda: enqueue("stock_daily", task_stock_daily(True),
                         target="个股数据·日频+季频", trigger="schedule"),
@@ -1218,6 +1395,10 @@ def _sync_cron_jobs(app, now: datetime = None):
             _catch_up(*args, now)
         except Exception as e:  # noqa: BLE001
             print(f"[scheduler] {args[0]}: 补跑判定失败(任务已登记, 下次同步再判): {e}")
+    try:
+        _rearm_update_retry(now)
+    except Exception as e:  # noqa: BLE001
+        print(f"[scheduler] 补排重启前没跑成的更新重试失败(下次同步再判): {e}")
 
 
 _WEEKDAYS = {"mon": "mon", "tue": "tue", "wed": "wed", "thu": "thu", "fri": "fri",

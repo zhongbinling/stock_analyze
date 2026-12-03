@@ -12,6 +12,8 @@ sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+from fetch_news import SRC_EM, SRC_MN, SRC_SINA, SRC_THS   # noqa: E402  来源名只在 fetch_news 里定义: 这里写死字面量的话, 那边改了名会悄悄对不上(轮着挑的名单里少了它, 不报错)
+
 
 def ensure_tables(conn):
     # D1-28 N3r: macro_events也在此确保(独立CLI跑时无server/macro建表,
@@ -84,6 +86,54 @@ def _is_paused() -> bool:
         return False
 
 
+RECENT_DAYS = 7             # 这么多天里的待分析行各来源轮着挑; 更早的积压不参与(名额有富余才轮到, 最新的先)
+PICK_ORDER = (SRC_MN, SRC_EM, SRC_THS, SRC_SINA)         # 轮着挑的先后: 官方宏观在前(量少)
+_PENDING = ("SELECT n.id, n.title, COALESCE(n.content,''), n.pub_time "
+            "FROM news_raw n LEFT JOIN news_local l ON l.news_id = n.id "
+            "WHERE (l.id IS NULL OR l.status = 'fail')")
+
+
+def _recent_cut() -> str:
+    """「最近」从哪儿算起(发布时间)"""
+    from datetime import datetime, timedelta
+    return (datetime.now() - timedelta(days=RECENT_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pick_pending(con, batch_size: int) -> list:
+    """挑这一批要分析的行 → [(id, 标题, 正文, 发布时间)]。
+    最近 RECENT_DAYS 天里的按来源轮着挑(每个来源里新的在前); 某个来源没有那么多待分析的, 空出来的位置别的来源接着用。
+    名额还有富余(最近的全挑完了)才轮到更早的积压 — 全局最新的先(改版前就只有这一条规则)。
+    为什么不干脆「全局最新优先」: 三路快讯往前翻页补齐(2026-12-02)之后新浪一天近 2000 条, 每次那一批会被它
+    一个来源占满, 东财 / 同花顺 / 官方宏观一条也轮不到"""
+    cut = _recent_cut()
+    sources = [r[0] for r in con.execute(
+        "SELECT DISTINCT n.src FROM news_raw n LEFT JOIN news_local l ON l.news_id = n.id "
+        "WHERE (l.id IS NULL OR l.status = 'fail') AND n.pub_time>=?", (cut,))]
+    sources.sort(key=lambda s: (PICK_ORDER.index(s) if s in PICK_ORDER else len(PICK_ORDER), s))
+    pools = [iter(con.execute(_PENDING + " AND n.src=? AND n.pub_time>=? ORDER BY n.pub_time DESC LIMIT ?",
+                              (src, cut, batch_size)).fetchall()) for src in sources]
+    out = []
+    while len(out) < batch_size:
+        took = False
+        for pool in pools:                       # 每一轮每个来源各取一条(新的先)
+            row = next(pool, None)
+            if row is not None:
+                out.append(row)
+                took = True
+                if len(out) >= batch_size:
+                    break
+        if not took:
+            break
+    if len(out) < batch_size:
+        picked = {r[0] for r in out}
+        for row in con.execute(_PENDING + " ORDER BY n.pub_time DESC LIMIT ?", (batch_size,)).fetchall():
+            if row[0] not in picked:
+                out.append(row)
+                if len(out) >= batch_size:
+                    break
+    return out
+
+
 def analyze_batch(batch_size: int = 5, db_path=None, cfg: dict = None) -> dict:
     """取N条待分析 → AI调用 → news_local + macro_events成品upsert
 
@@ -97,13 +147,8 @@ def analyze_batch(batch_size: int = 5, db_path=None, cfg: dict = None) -> dict:
     db_path = db_path or BASE / "data" / "macro.db"
     con = _connect(db_path)
     ensure_tables(con)
-    # 取待分析(无news_local记录或status=fail)
-    rows = con.execute("""
-        SELECT n.id, n.title, COALESCE(n.content,''), n.pub_time
-        FROM news_raw n
-        LEFT JOIN news_local l ON l.news_id = n.id
-        WHERE l.id IS NULL OR l.status = 'fail'
-        ORDER BY n.pub_time DESC LIMIT ?""", (batch_size,)).fetchall()
+    # 取待分析(无news_local记录或status=fail): 最近 7 天的各来源轮着挑, 见 _pick_pending
+    rows = _pick_pending(con, batch_size)
     if not rows:
         con.close()
         return {"analyzed": 0, "msg": "无待分析"}

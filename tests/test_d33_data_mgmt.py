@@ -109,48 +109,277 @@ ALL_IDS = {"daily_update", "stock_daily", "stock_weekly", "daily_generate",
 
 
 def test_catchup_after_downtime(cron, capsys):
-    """停机错过周一的定时任务, 周二02:00启动: 全部重挂 + 未执行的补跑一次。
-    - 当天稍后还会定时运行的(更新链/个股日频)不补: 盘中补跑会把当日盘中
-      快照写成"已有日", 挡住盘后的正式抓取
-    - 备份错过即补; 周频个股链下次在周五 → 补; 简报过期(>3h)不补"""
+    """停机错过周一的定时任务, 周二02:00启动: 全部重挂 + 未执行的补跑一次 — 更新链排在最前(数据先更新,
+    后面补跑的视图生成才用得上新数据), 然后是个股链、备份。
+    - 更新链 / 个股日频照补(2026-12-02 用户决定): 哪怕当天晚些时候还会定时运行。电脑一觉睡过午夜的时候,
+      「当天还会跑」意味着上一天的更新链要拖到当天 16:35 — 整整一天没有数据(2026-12-01 就是这样)
+    - 更新链在交易日盘中不补(见后面几个用例); 简报过期(>3h)不补"""
     J = cron["J"]
     capsys.readouterr()
     _sync(cron, datetime(2026, 11, 24, 2, 0))
     assert set(J._scheduler.jobs) == ALL_IDS
-    assert J._q.qsize() == 3
+    assert J._q.qsize() == 5
     printed = [l for l in capsys.readouterr().out.splitlines() if "补跑一次" in l]
-    # 打印补跑的: 周频个股链 / 视图生成(无视图定义, 实际0项入队) / 日备 / 周备
-    assert len(printed) == 4 and all("被错过" in l for l in printed)
+    # 打印补跑的: 更新链 / 个股日频 / 周频个股链 / 视图生成(无视图定义, 实际0项入队) / 日备 / 周备
+    assert len(printed) == 6 and all("被错过" in l for l in printed)
     _sync(cron, datetime(2026, 11, 24, 2, 5))            # 再同步: 已排队的不重复
-    assert J._q.qsize() == 3
+    assert J._q.qsize() == 5
     # 且不再误报"补跑"(准点触发/已补跑但尚未起跑的任务在任务表里还没有记录)
     assert "补跑一次" not in capsys.readouterr().out
-    assert _drain(cron) == [("stock_daily", "个股数据·日频+季频"),
+    assert _drain(cron) == [("update", ""),                                 # 12-01 的那次: 过了午夜醒来就该补
+                            ("stock_daily", "个股数据·日频"),
+                            ("stock_daily", "个股数据·日频+季频"),
                             ("backup", "daily"), ("backup", "weekly")]
     for e in J._queue_log:
         e["state"] = "done"
     J._queue_log.clear()
 
 
-def test_catchup_skips_when_todays_run_is_ahead(cron):
-    """周二10:00(工作日盘中前): 周一16:35更新链被错过, 但当天16:35即将运行
-    且会覆盖全部近端数据 → 不补; 备份不受此限"""
+def test_catchup_on_a_trading_morning_waits_because_of_the_intraday_guard(cron):
+    """周二10:00(交易日盘中): 周一16:35更新链被错过, 现在补会把当日盘中快照写成「已有日」→ 不补(15:05 之后再看);
+    个股日频没有这个问题, 下一次要等到 19:30 → 现在就补; 备份不受此限"""
     J = cron["J"]
     _sync(cron, datetime(2026, 11, 24, 10, 0))
     q = _drain(cron)
     J._queue_log.clear()
     assert ("update", "") not in q
-    assert ("stock_daily", "个股数据·日频") not in q      # 当天19:30会跑
+    assert ("stock_daily", "个股数据·日频") in q
     assert ("backup", "daily") in q
 
 
+@pytest.mark.parametrize("clock, caught_up", [
+    (datetime(2026, 12, 1, 8, 0), True),        # 周二 08:00(开盘前): 周一的更新链补
+    (datetime(2026, 12, 1, 14, 30), True),      # 14:30: 离 16:35 还有 2 小时 05 分 → 补
+    (datetime(2026, 12, 1, 14, 40), False),     # 14:40: 还有 1 小时 55 分 → 等那一次
+    (datetime(2026, 12, 2, 3, 0), True),        # 又睡过了一天: 周三凌晨补周二的
+])
+def test_catchup_waits_only_when_the_next_run_is_within_two_hours(cron, monkeypatch, clock, caught_up):
+    """下一次定时运行离现在不到两小时才不补(等它); 更远的现在就补 — 哪怕当天还有一次。
+    这里把盘中保护关掉, 只看这条规则(盘中保护见上一个用例)。
+    旧规则是「当天还有一次就不补」: 过了午夜才醒来时, 上一天 16:35 的更新链被整整拖了一天"""
+    from server import jobs as J
+    monkeypatch.setattr(J, "_intraday", lambda now: False)
+    _sync(cron, datetime(2026, 11, 30, 12, 0))               # 周一中午还醒着: 一切正常
+    _drain(cron)
+    J._queue_log.clear()
+    _sync(cron, clock)                                       # 一觉睡到 clock
+    q = _drain(cron)
+    J._queue_log.clear()
+    assert (("update", "") in q) is caught_up, q
+
+
+@pytest.mark.parametrize("clock, caught_up", [
+    (datetime(2026, 12, 2, 8, 20), True),        # 周二 08:20 醒来: 更新链跑得完(任务表里近 60 次的中位数 25 分钟、九成 39 分钟以内)
+    (datetime(2026, 12, 2, 8, 40), False),       # 08:40: 离开盘不到 45 分钟, 这会儿起跑要跑进盘中 → 等收盘后的那一次同步
+    (datetime(2026, 12, 2, 9, 10), False),       # 09:10: 同上。旧规则「当天还有一次就不补」碰巧把交易日整个早上都挡着,
+                                                 # 换成两小时规则之后开盘前这一段要靠这条自己挡(评审提出)
+])
+def test_catchup_update_waits_when_the_chain_would_run_into_the_session(cron, monkeypatch, clock, caught_up):
+    """交易日开盘前不到 45 分钟才醒来: 这会儿补跑更新链, 它要跑到开盘之后(盘中快照会被当成当日数据) — 不补。
+    当天 16:35 那一次本来也会把前一天的缺口补上"""
+    import server.market as M
+    J = cron["J"]
+    db = cron["tmp"] / "cal.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE calendar(cal_date TEXT PRIMARY KEY, is_open INTEGER)")
+    con.executemany("INSERT INTO calendar VALUES(?, 1)", [("20261130",), ("20261201",), ("20261202",)])
+    con.commit()
+    con.close()
+    monkeypatch.setattr(M, "_conn", lambda: sqlite3.connect(str(db)))
+    _sync(cron, datetime(2026, 12, 1, 12, 0))               # 周一中午还醒着
+    _drain(cron)
+    J._queue_log.clear()
+    _sync(cron, clock)                                       # 周一 16:35 睡过去了, 一觉睡到 clock
+    q = _drain(cron)
+    J._queue_log.clear()
+    assert (("update", "") in q) is caught_up, q
+
+
+def _calendar(cron, monkeypatch, rows):
+    """交易日历替身(rows: {'YYYYMMDD': 开不开市}): _intraday / is_trading_day_today 读它, 不碰生产库"""
+    import server.market as M
+    db = cron["tmp"] / "cal.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE IF NOT EXISTS calendar(cal_date TEXT PRIMARY KEY, is_open INTEGER)")
+    con.executemany("INSERT OR REPLACE INTO calendar VALUES(?, ?)", list(rows.items()))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(M, "_conn", lambda: sqlite3.connect(str(db)))
+
+
+def test_a_retry_that_was_pending_when_the_service_restarted_is_scheduled_again(cron, monkeypatch, capsys):
+    """电脑一醒来就自动补跑更新链(19:46), 用户这时候重启服务把链打断: 重启前排下的「30 分钟后重试」是内存里的一次性任务,
+    跟着没了, 计数留在库里。重启之后同步定时任务时把它接着排上 — 不排的话这一天剩下的步骤要到第二天 16:35 才补上
+    (2026-12-03 实际发生)。已经排着的不再排、也不往后推; 那一趟跑完、数据跟上了, 计数照常清零"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261201": 1, "20261202": 1})
+    _sync(cron, datetime(2026, 12, 1, 19, 46))               # 周二 16:35 睡过去了, 这时候醒来
+    assert ("update", "") in _drain(cron)
+    assert not [j for j in J._scheduler.jobs if j.startswith("update_retry")], "没有待重试的(计数是 0)不会凭空排一个"
+    J._queue_log.clear()
+    with cron["app"].app_context():
+        monkeypatch.setattr("server.market._mood_latest", lambda: "2026-12-01")
+        J._post_update_check({"kind": "update"}, 1073807364, None)   # 那一趟跑到一半服务被停: 子进程被杀, 任务以失败收场
+        assert J.get_setting("update_retry_n") == "1"
+    assert "update_retry_1" in J._scheduler.jobs
+    # 服务重启: 内存里的定时任务、「补跑过」的记录都没了; 库里的任务行和计数还在
+    J._scheduler = _Sched()
+    J._caught_up.clear()
+    J._queue_log.clear()
+    _add_job(cron, "update", "", datetime(2026, 12, 1, 19, 47), status="fail")
+    capsys.readouterr()
+    _sync(cron, datetime(2026, 12, 1, 19, 55))
+    assert ("update", "") not in _drain(cron)               # 那一趟算跑过了(失败), 不再当「错过」补
+    armed = J._scheduler.jobs["update_retry_1"]
+    assert armed[1].run_date.replace(tzinfo=None) == datetime(2026, 12, 1, 20, 25)
+    assert "12-01 20:25 接着重试" in capsys.readouterr().out
+    _sync(cron, datetime(2026, 12, 1, 20, 0))                # 每 5 分钟的同步: 已经排着的不动、不往后推
+    assert J._scheduler.jobs["update_retry_1"] is armed
+    # 到点: 调度器把这一趟从任务表里拿掉、入队更新链; 它要跑半个多小时, 跑完之前计数还是 1 — 这时候同步不能再排一个
+    J._scheduler.remove_job("update_retry_1")
+    J._queue_log.clear()
+    armed[0]()
+    _sync(cron, datetime(2026, 12, 1, 20, 30))
+    assert "update_retry_1" not in J._scheduler.jobs
+    assert _drain(cron).count(("update", "")) == 1
+    # 这一趟跑完、数据跟上了 → 计数清零
+    with cron["app"].app_context():
+        J._post_update_check({"kind": "update"}, 0, None)
+        assert J.get_setting("update_retry_n") == "0"
+
+
+def test_no_retry_is_scheduled_when_nothing_is_pending(cron, monkeypatch):
+    """计数是 0(上一次更新是成功的): 同步的时候不会凭空排一个重试。要没有更新链在排队 / 在跑的时候才看得出这一点
+    (变异验证: 去掉「计数 > 0」的判断, 别的用例照样过 — 那些用例里同步的时候正好都有链在排队)"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261201": 1})
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "0")
+    _add_job(cron, "update", "", datetime(2026, 12, 1, 16, 36))     # 周二 16:35 那一次按时跑完了
+    _sync(cron, datetime(2026, 12, 1, 20, 0))
+    assert _drain(cron).count(("update", "")) == 0
+    assert not [j for j in J._scheduler.jobs if j.startswith("update_retry")]
+
+
+def test_a_retry_that_was_missed_while_the_computer_slept_is_scheduled_again(cron, monkeypatch):
+    """排好的重试在到点之前电脑又睡过去了: 过了点的任务调度器直接丢掉(宽限只有 1 秒), 醒来之后没人重试。
+    下一次同步看到「计数还在、调度器里却没有这个任务、也没有更新链在排队 / 在跑」→ 再排一次。
+    (评审发现: 按「本进程补排过哪个编号」来记的话, 补排的那一个被睡过去之后就永远不再补排了)"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261201": 1})
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "2")
+    _add_job(cron, "update", "", datetime(2026, 12, 1, 16, 36))       # 周二 16:35 那一次按时跑了(不然这趟同步会先去补跑它)
+    _sync(cron, datetime(2026, 12, 1, 20, 0))
+    assert J._scheduler.jobs["update_retry_2"][1].run_date.replace(tzinfo=None) == datetime(2026, 12, 1, 20, 30)
+    J._scheduler.remove_job("update_retry_2")                  # 20:10 ~ 22:00 电脑睡着了: 20:30 那一次被调度器丢掉
+    _sync(cron, datetime(2026, 12, 1, 22, 0))
+    assert J._scheduler.jobs["update_retry_2"][1].run_date.replace(tzinfo=None) == datetime(2026, 12, 1, 22, 30)
+
+
+def test_a_retry_that_has_fired_is_not_scheduled_again_while_its_chain_is_still_running(cron, monkeypatch):
+    """正常流程: 更新失败 → 排 30 分钟后的重试 → 到点了, 调度器把这个一次性任务拿掉、入队更新链。这一趟要跑半个多小时,
+    跑完之前计数还是老样子, 这中间每 5 分钟同步一次 — 不能当成「重试丢了」再排一个。
+    (评审发现: 再排一个的话, 第一趟成功了它到点还会再跑一整趟)"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261205": 0})
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "0")
+        monkeypatch.setattr("server.market._mood_latest", lambda: "2026-01-01")
+        J._post_update_check({"kind": "update"}, 1, None)       # 更新失败 → 排重试(第 1 次)
+        assert J.get_setting("update_retry_n") == "1"
+    fire = J._scheduler.jobs["update_retry_1"]
+    J._scheduler.remove_job("update_retry_1")                   # 到点: 调度器拿掉它
+    J._queue_log.clear()
+    fire[0]()                                                    # 入队更新链
+    J._set_log_state("update", "", "queued", "running")            # 工作线程取走它, 开始跑
+    assert [e["state"] for e in J._log_entries()] == ["running"]
+    _sync(cron, datetime(2026, 12, 5, 10, 5))
+    assert "update_retry_1" not in J._scheduler.jobs
+    # 这一趟跑完了、数据还是没跟上: 照常排下一次(第 2 次), 不是把第 1 次再排一遍
+    with cron["app"].app_context():
+        J._post_update_check({"kind": "update"}, 1, None)
+        assert J.get_setting("update_retry_n") == "2"
+    assert [j for j in J._scheduler.jobs if j.startswith("update_retry")] == ["update_retry_2"]
+
+
+def test_a_sync_that_catches_up_the_chain_does_not_also_schedule_a_retry(cron, monkeypatch):
+    """重启之后的那次同步把被打断的更新链当「错过」补跑了: 同一趟同步不再补排重试 — 那一趟跑完自然会判。
+    (评审发现: 两个都排的话, 补跑的那一趟成功了, 30 分钟后的重试到点还会白跑一整趟)"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261201": 1})
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "1")
+    _add_job(cron, "update", "", datetime(2026, 12, 1, 19, 47), status="fail",
+             log="[2026-12-01 19:55:50] ⚠ 服务重启, 任务中断")
+    _sync(cron, datetime(2026, 12, 1, 19, 56))
+    assert _drain(cron).count(("update", "")) == 1
+    assert not [j for j in J._scheduler.jobs if j.startswith("update_retry")]
+
+
+@pytest.mark.parametrize("clock, auto, armed", [
+    (datetime(2026, 12, 1, 8, 10), "1", None),                            # 周二 08:10: 今天 16:35 还有定时更新 → 不另排
+    (datetime(2026, 12, 1, 10, 0), "1", None),                            # 盘中: 同上
+    (datetime(2026, 12, 1, 10, 0), "0", datetime(2026, 12, 1, 15, 6)),    # 定时更新关着 → 排到收盘后
+    (datetime(2026, 12, 1, 14, 40), "1", None),                           # 半小时后是收盘之后、可当天的定时更新还没跑: 也等它
+    (datetime(2026, 12, 1, 14, 40), "0", datetime(2026, 12, 1, 15, 10)),  # 定时更新关着: 半小时后(已经收盘)
+    (datetime(2026, 12, 5, 10, 0), "1", datetime(2026, 12, 5, 10, 30)),   # 周六: 不受限制
+])
+def test_a_rescheduled_retry_is_never_placed_in_the_session(cron, monkeypatch, clock, auto, armed):
+    """补排的重试和平时排的重试是同一个规矩(_retry_due): 不排在交易时段里(含开盘前 45 分钟); 今天还有定时更新就等它
+    (盘中, 以及收盘之后到定时更新之间的失败都等它), 没有可等的才排到 15:06。
+    (这里上一次定时更新是跑过的 — 不然同一趟同步会先把它当「错过」补跑, 补跑了就不再排重试, 见下一个用例)"""
+    from server import jobs as J
+    _calendar(cron, monkeypatch, {"20261201": 1})
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "2")
+        J.set_setting("auto_update", auto)
+    _add_job(cron, "update", "", datetime(2026, 11, 30, 16, 36))     # 周一、周五 16:35 那两次都按时跑了
+    _add_job(cron, "update", "", datetime(2026, 12, 4, 16, 36))
+    _sync(cron, clock)
+    retries = {j: t[1] for j, t in J._scheduler.jobs.items() if j.startswith("update_retry")}
+    if armed is None:
+        assert retries == {}
+    else:
+        assert list(retries) == ["update_retry_2"] and retries["update_retry_2"].run_date.replace(tzinfo=None) == armed
+
+
+def test_the_rescheduled_retry_is_a_real_scheduler_job(cron, monkeypatch):
+    """用真的 APScheduler(没启动, 只登记)走一遍: 任务按编号登记得上, 之后同步时查得到它 — 不会再排一遍把时间往后推"""
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from server import jobs as J
+    real = BackgroundScheduler(timezone="Asia/Shanghai")
+    monkeypatch.setattr(J, "_scheduler", real)
+    with cron["app"].app_context():
+        J.set_setting("update_retry_n", "1")
+    _add_job(cron, "update", "", datetime(2026, 12, 4, 16, 36))      # 周五 16:35 那一次按时跑了
+    _sync(cron, datetime(2026, 12, 5, 10, 0))                # 周六
+    job = real.get_job("update_retry_1")
+    assert job is not None and job.trigger.run_date.replace(tzinfo=None) == datetime(2026, 12, 5, 10, 30)
+    _sync(cron, datetime(2026, 12, 5, 10, 5))
+    assert real.get_job("update_retry_1").trigger.run_date.replace(tzinfo=None) == datetime(2026, 12, 5, 10, 30)
+
+
+def test_stock_daily_catchup_uses_the_same_two_hour_rule(cron):
+    """个股日频(19:30): 睡到当天 17:20 醒来(离 19:30 还有 2 小时 10 分)→ 补; 17:45(还有 1 小时 45 分)→ 等"""
+    J = cron["J"]
+    _sync(cron, datetime(2026, 12, 1, 17, 20))               # 周二 17:20: 周一 19:30 的被错过
+    assert ("stock_daily", "个股数据·日频") in _drain(cron)
+    J._queue_log.clear()
+    J._caught_up.clear()
+    _sync(cron, datetime(2026, 12, 2, 17, 45))               # 周二那次也睡过去了, 周三 17:45 才醒: 离 19:30 不到两小时
+    q = _drain(cron)
+    J._queue_log.clear()
+    assert ("stock_daily", "个股数据·日频") not in q
+
+
 def test_catchup_runs_on_weekend(cron):
-    """周六10:00: 周五的更新链/备份被错过, 下次定时在周一 → 立即补"""
+    """周六10:00: 周五的更新链/备份被错过, 下次定时在周一 → 立即补; 个股日频下一次在当天 19:30(远着) → 也补"""
     J = cron["J"]
     _sync(cron, datetime(2026, 11, 28, 10, 0))
     q = _drain(cron)
     J._queue_log.clear()
-    assert q == [("update", ""), ("stock_daily", "个股数据·日频+季频"),
+    assert q == [("update", ""), ("stock_daily", "个股数据·日频"), ("stock_daily", "个股数据·日频+季频"),
                  ("generate", "数据简报"),                # 周六07:00晨报, 迟到3h
                  ("backup", "daily"), ("backup", "weekly")]
 
@@ -587,4 +816,6 @@ def test_analyze_all_continuation_queue_full(server_app, monkeypatch):
     text = "\n".join(logs)
     assert "续排失败" in text and "剩余" in text      # 不是无声终止
     assert "分析结束: 本次本地20" in text
+    while not J._q.empty():                            # 队列是这个用例故意占满的: 用完清空 — 不然后面文件的用例入不了队
+        J._q.get_nowait()
     J._queue_log.clear()

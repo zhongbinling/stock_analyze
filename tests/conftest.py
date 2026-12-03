@@ -143,6 +143,7 @@ def server_app(tmp_path, monkeypatch):
     _jobs._queue_log.clear()
     _jobs._seq_jobs.clear()                        # 入队序号 → 任务编号的登记也是进程内的状态, 各用例互不串
     _jobs._unrecorded.clear()
+    _jobs._pending_close.clear()                   # 等着补记的任务结果(没收尾的那几行)同理
     with app.app_context():
         SV.db.create_all()
         from server.models import User

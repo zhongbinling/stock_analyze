@@ -171,15 +171,24 @@ def jobs_center_page():
     return render_template("admin/jobs_center.html")
 
 
+def _running_jobs(kind=None):
+    """任务表里真的还在跑的行(新的在前)。结果没能记进任务表、等着补记的那些不算 — 任务早就结束了(jobs.is_finished)。
+    页面上各处「运行中」都从这儿取: 各查各的话, 一处说在跑、一处说没在跑"""
+    from server import jobs
+    q = Job.query.filter_by(status="running")
+    if kind:
+        q = q.filter_by(kind=kind)
+    return [j for j in q.order_by(Job.id.desc()).all() if not jobs.is_finished(j.id)]
+
+
 @bp_admin.get("/api/jobs/center")
 @require_level(7)
 def api_jobs_center():
     """三视图数据: running(Job表) + queued(登记簿) + scheduled(jobstore) + paused"""
     from server import jobs as J
-    from server.models import Job
     running = []
     try:
-        for j in Job.query.filter_by(status="running").all():
+        for j in _running_jobs():
             started = j.started_at
             elapsed = None
             if started:
@@ -200,13 +209,16 @@ def api_jobs_center():
 @require_level(7)
 def api_jobs_list():
     """历史任务列表(最近N条, 任务运行中心/历史区)"""
+    from server import jobs
     from server.models import Job
     n = min(int(request.args.get("limit", 20) or 20), 100)
-    jobs = Job.query.order_by(Job.id.desc()).limit(n).all()
+    rows = Job.query.order_by(Job.id.desc()).limit(n).all()
     return jsonify({"jobs": [{"id": j.id, "kind": j.kind, "target": j.target,
-                              "status": j.status, "progress": j.progress,
+                              # 结果没能记进任务表、等着补记的那几行照真实结果说(那一行在任务表里还停在「运行中」)
+                              "status": jobs.finished_as(j.id) or j.status,
+                              "progress": j.progress,
                               "duration_s": j.duration_s,
-                              "started_at": str(j.started_at or "")} for j in jobs]})
+                              "started_at": str(j.started_at or "")} for j in rows]})
 
 
 @bp_admin.post("/api/jobs/pause")
@@ -861,9 +873,8 @@ def api_macro_events():
 @require_level(7)
 def api_macro_news_running():
     """D1-30b: 新闻抓取/AI分析运行态"""
-    from server.models import Job
     running = {}
-    for j in Job.query.filter_by(status="running").all():
+    for j in _running_jobs():
         running.setdefault(j.kind, []).append(j.target or "")
     return jsonify({"running": running})
 
@@ -1127,8 +1138,9 @@ def api_update():
 @require_level(7)
 def api_jobpoll():
     from server import jobs
-    cur = Job.query.filter_by(status="running").order_by(Job.id.desc()).first()
-    recent = (Job.query.filter(Job.status.in_(("done", "fail")))
+    going = _running_jobs()
+    cur = going[0] if going else None            # 结果没能记进任务表的那几行不算在跑(任务早就结束了, 等着补记) —
+    recent = (Job.query.filter(Job.status.in_(("done", "fail")))   # 不然更新 / 补全按钮会一直被禁用到它被补记上
               .order_by(Job.id.desc()).limit(10).all())
     run = None
     if cur:
@@ -1531,12 +1543,12 @@ def api_backfill_logs():
                     "at": r.started_at.strftime("%m-%d %H:%M:%S") if r.started_at else ""})
     # D1-4: 当前运行中的补全进度(解析回补循环既有的 [n/N] 日志输出)
     running = None
-    cur = Job.query.filter_by(kind="backfill", status="running").order_by(Job.id.desc()).first()
-    if cur and cur.log:
-        m = re.findall(r"\[(\d+)/(\d+)\]", cur.log)
+    going = _running_jobs(kind="backfill")
+    if going and going[0].log:
+        m = re.findall(r"\[(\d+)/(\d+)\]", going[0].log)
         if m:
             n, tot = int(m[-1][0]), int(m[-1][1])
-            running = {"target": cur.target or "", "n": n, "total": tot,
+            running = {"target": going[0].target or "", "n": n, "total": tot,
                        "pct": round(n / tot * 100) if tot else 0}
     return jsonify({"logs": out, "running": running})
 

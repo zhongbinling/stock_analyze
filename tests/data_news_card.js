@@ -171,9 +171,9 @@ function aroundPost(P) {
 }
 const card = P => P.els.newsDetail.innerHTML;
 const msg = P => P.els.newsMsg.textContent;
-const QUEUED = '⏳ 已入队, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
-const BEHIND = '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒';
-const PULLING = '⏳ 正在拉取, 一般 20 ~ 30 秒; 结束后这里的数字会自动刷新';
+const QUEUED = '⏳ 已入队, 一般 20 ~ 30 秒(要补缺口时几分钟); 结束后这里的数字会自动刷新';
+const BEHIND = '⏳ 已入队, 排在其他任务后面; 轮到它时一般 20 ~ 30 秒(要补缺口时几分钟)';
+const PULLING = '⏳ 正在拉取, 一般 20 ~ 30 秒(要补缺口时几分钟); 结束后这里的数字会自动刷新';
 const WAITING = '⏳ 同一个任务正在运行; 结束后这里的数字会自动刷新';
 const QUEUED_WAIT = '⏳ 同一个任务排在队列里; 轮到它跑完后这里的数字会自动刷新';
 const GAVE_UP = '⏳ 还在排队或运行; 结束后点页面上的「刷新」';
