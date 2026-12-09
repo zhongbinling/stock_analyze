@@ -37,22 +37,33 @@ def test_data_page_injects_scan_ds(server_app):
 # ── ③ ETF昨日曲线并行化 ──
 
 def test_yday_etf_parallel(tmp_path, monkeypatch):
-    """并行拉取后曲线正确(锚定+单调)"""
+    """并行拉取后曲线正确(锚定+单调)。前一交易日没有存档才走这条路; 行情库是临时目录里自己建的(以前读的是生产库)。
+    前一交易日由行情库的交易日历给(10-31 是周六, 它的前一交易日是 10-30)"""
     from server import rt
-    import probe_rt
+    from fetch_etf import ETF_INDEXES
+    import sqlite3
+    codes = tuple(sorted(f"{c[-2:].lower()}{c[:6]}" for c in ETF_INDEXES))
+    core = tmp_path / "c"
+    (core / "data").mkdir(parents=True)
+    monkeypatch.setattr(rt, "CORE", core)
+    c = sqlite3.connect(str(core / "data" / "sentiment.db"))
+    c.execute("CREATE TABLE etf_daily(code TEXT, date TEXT, amount REAL)")
+    c.executemany("INSERT INTO etf_daily VALUES(?,'2026-10-30', 5.0e6)", [(x,) for x in ETF_INDEXES])
+    c.execute("CREATE TABLE calendar(cal_date TEXT PRIMARY KEY, is_open INTEGER, pretrade_date TEXT)")
+    c.executemany("INSERT INTO calendar VALUES(?, 1, ?)", [("20261029", "20261028"), ("20261030", "20261029"), ("20261102", "20261030")])
+    c.commit(); c.close()
+    monkeypatch.setattr(rt, "RT_DB", tmp_path / "rt.db")
+    monkeypatch.setattr(rt, "_yday_etf_curve_cache", {})
     # mkline格式: bars = [[YYYYMMDDHHMM, open, close, high, low, vol], ...]
     bars = [["202610300930", "1", "1", "1", "1", "100"],
             ["202610300931", "1", "1", "1", "1", "200"],
             ["202610301500", "1", "1", "1", "1", "300"]]
-    body = json.dumps({"data": {c: {"m1": bars} for c in
-        ("sz159901", "sz159915", "sz159919", "sz159949",
-         "sh510050", "sh510300", "sh510500", "sh512100")}})
-    from server import rt as _rt
-    monkeypatch.setattr(_rt, "_mkline", lambda code="sh000001", n=640:
+    body = json.dumps({"data": {code: {"m1": bars} for code in codes}})
+    monkeypatch.setattr(rt, "_mkline", lambda code="sh000001", n=640:
                         json.loads(body)["data"].get(code, {}).get("m1", []))
     monkeypatch.setattr(rt, "_mkline_cache", {})
     r = rt._yday_etf_curve("2026-10-31")
-    assert r is not None
+    assert r is not None and r["src"] == "mkline" and r["anchor"] == "official" and r["total_yi"] == 400.0   # 8 只 × 50 亿
     vals = list(r["points"].values())
     assert vals == sorted(vals)
 

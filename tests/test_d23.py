@@ -65,7 +65,9 @@ def test_rt_series_minute_scores(rs_env):
     assert len(out) == 3
     assert all(v is not None for v in out)          # 每分钟都有分
     assert all(-100 <= v <= 100 for v in out)
-    assert RS.rt_series(conn, snap, []) == [] if False else True  # 空分钟安全
+    conn = rs_env["connect"]()                        # 上面那个连接已经关了
+    assert RS.rt_series(conn, snap, []) == []         # 没有分钟: 不算分, 回空(原先这一行写成「if False else True」, 永远成立)
+    conn.close()
 
 
 # ── ② 昨收按显示日 ──
@@ -80,14 +82,16 @@ def test_meta_by_display_date(tmp_path, monkeypatch):
     c.execute("CREATE TABLE index_daily(code TEXT, date TEXT, close REAL, amount REAL)")
     c.executemany("INSERT INTO index_daily VALUES('1.000001',?,?,?)",
                   [("2026-10-28", 3681.47, 7.4e11), ("2026-10-29", 3651.43, 7.2e11)])
-    c.execute("CREATE TABLE etf_daily(date TEXT, amount REAL)")
-    c.execute("INSERT INTO etf_daily VALUES('2026-10-28', 3.9e5)")
-    c.execute("INSERT INTO etf_daily VALUES('2026-10-29', 4.0e5)")
+    c.execute("CREATE TABLE etf_daily(code TEXT, date TEXT, amount REAL)")
+    from fetch_etf import ETF_INDEXES
+    c.executemany("INSERT INTO etf_daily VALUES(?,'2026-10-28', ?)", [(x, 3.9e5 / 8) for x in ETF_INDEXES])   # 国家队 8 只合计 3.9e5 千元
+    c.executemany("INSERT INTO etf_daily VALUES(?,'2026-10-29', ?)", [(x, 4.0e5 / 8) for x in ETF_INDEXES])
+    c.execute("INSERT INTO etf_daily VALUES('159903.SZ','2026-10-28', 2.0e6)")   # 深成指ETF: 不属于国家队口径, 不进合计(8 只不齐的那天也不算有它才齐)
     c.commit(); c.close()
     monkeypatch.setattr(rt, "CORE", core)
     m = rt._meta("2026-10-29")                      # 显示10-29 → 昨收=10-28
     assert m["prev_close"] == 3681.47 and m["prev_date"] == "2026-10-28"
-    assert m["prev_etf_yi"] == round(3.9e5 / 1e5)   # 前一日ETF
+    assert m["prev_etf_yi"] == round(3.9e5 / 1e5)   # 前一日ETF(只算国家队口径那 8 只)
     m2 = rt._meta()                                 # 默认=最新(10-29)
     assert m2["prev_close"] == 3651.43
 
@@ -127,4 +131,6 @@ def env_d22(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "CORE", tmp_path / "c")   # _meta隔离
     (tmp_path / "c").mkdir()
     shutil.copy(CORE / "config.yaml", tmp_path / "c" / "config.yaml")
+    monkeypatch.setattr(rt, "_yday_curve", lambda display_date: None)       # 昨日曲线要出网, 这里不测(原先每调一次就真的去连)
+    monkeypatch.setattr(rt, "_yday_etf_curve", lambda display_date: None)
     return rt

@@ -91,6 +91,6 @@ def test_probe_script_wired():
     """探测脚本接线: 源清单/限流策略(东财不burst护IP)/burst计数"""
     src = (CORE / "probe_rt.py").read_text(encoding="utf-8")
     for marker in ("qt.gtimg.cn", "push2.eastmoney.com", "hq.sinajs.cn",
-                   "minute/query", "trends2", "f104", "159915"):
+                   "minute/query", "trends2", "f104", "from fetch_etf import ETF_INDEXES"):   # ETF 清单同 fetch_etf.ETF_INDEXES(和实时页采样的是同一组)
         assert marker in src, f"缺源标记: {marker}"
     assert "n_qt" in src and "不burst" in src     # 东财只间隔探测的说明

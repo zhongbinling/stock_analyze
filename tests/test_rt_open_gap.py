@@ -114,24 +114,15 @@ def test_heal_failure_cooldown(env, monkeypatch):
     assert len(calls) == 2                          # 过冷却重试(仍空, 再冷却)
 
 
-def test_fixed_axis_ui_markers():
-    """定轴断块UI: 全日242槽固定轴 + 槽对齐序列 + 差分跨缺槽携带 + node语法门禁"""
-    import re
-    import shutil
-    import subprocess
+def test_fixed_axis_ui_markers(js_syntax):
+    """定轴断块UI: 全日242槽固定轴 + 槽对齐序列 + 差分跨缺槽携带 + node语法门禁(conftest 的 js_syntax: 走临时文件, node 不可用时跳过而不是悄悄过)"""
     html = (REPO / "server" / "templates" / "admin" / "realtime.html").read_text(encoding="utf-8")
     for mk in ("const SLOTS", "const A = SLOTS.map", "const ts = SLOTS;",
-               "A.map(x => x.close ?? null)", "let pv = null, pc = null",
+               "A.map(x => x.close ?? null)", "let pv = null, pc2 = null",       # pc2 = 上一分钟的价格(2026-12-05 改版后 pc 是昨收)
                "bySlot.set(x.t.slice(0, 5), x)"):
         assert mk in html, f"缺: {mk}"
     assert "const ts = S.map" not in html            # 轴不再数据驱动
-    if shutil.which("node"):
-        blocks = re.findall(r"<script>([\s\S]*?)</script>", html)
-        main = max(blocks, key=len)
-        r = subprocess.run([shutil.which("node"), "-e",
-                            "new Function(process.argv[1])", main],
-                           capture_output=True, text=True, timeout=120)
-        assert r.returncode == 0, f"JS语法错误: {r.stderr[:300]}"
+    js_syntax.check_html(html)
 
 
 def test_heal_duplicate_anchor_single_insert(env, monkeypatch):

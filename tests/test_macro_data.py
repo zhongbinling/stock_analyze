@@ -872,6 +872,10 @@ def test_backfill_is_idempotent_and_reports_failure(db, fake):
 def test_cli_status_uses_the_default_path(db, fake, monkeypatch, capsys):
     FM.refresh(path=db, today=TODAY)
     capsys.readouterr()                                             # 只要命令行这一次的输出
+    # 命令行入口不看「今天」参数, 按真实时钟判健康度; 库里的数是按 TODAY 灌的, 把时钟也钉在那一天 —
+    # 不然这条用例跟着日历变: 2026-12-08 跑就是 warn(数据是 11-29 的, 已经「落后」了)
+    pinned = type("PinnedDate", (date,), {"today": staticmethod(lambda: date.fromisoformat(TODAY))})
+    monkeypatch.setattr(MD, "date", pinned)
     monkeypatch.setattr(sys, "argv", ["fetch_macro.py", "--status"])
     assert FM.main() == 0
     out = json.loads(capsys.readouterr().out)

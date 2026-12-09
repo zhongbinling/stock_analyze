@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """测试夹具: 用临时 SQLite 构造确定性数据 → build_payload/generate_html 全栈可测"""
 import json
+import shutil
 import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -276,6 +278,29 @@ def _isolate_views_store(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "VIEWS_STORE", tmp_path / "views_store")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_realtime(tmp_path, monkeypatch):
+    """每个测试默认把实时行情采集(server/rt.py)的两个落点指到临时目录 — rt.RT_DB 是采集线程写的实时库
+    core/data/realtime.db; rt.CORE 下面是行情库 data/sentiment.db(只读打开)和 config.yaml。
+    2026-12-06 起「昨日曲线」会去读前一交易日的存档和交易日历: 用例不带夹具直接调 rt 的函数, 读到的就是生产库里的东西,
+    结果跟着生产数据走(那天的存档有没有、全不全), 换一天跑就换一个结果。各测试文件自带的夹具在其后执行, 行为不变。
+    顺带把三个「上一次取数」的状态清成开头的样子(分钟线取不到之后一分钟内不再要、涨跌家数取不到之后 45 秒内不再问、行情概览的缓存),
+    以及「盘中部署那一天重启前那一段的 ETF 累计额还要不要补」的标记: 它们是模块级的, 一个用例里取失败了 / 读回了改版前的存档,
+    要是带进下一个用例, 那边的取数就被「退避」跳过去, 结果看跑的顺序"""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    import server.rt as rt
+    monkeypatch.setattr(rt, "RT_DB", tmp_path / "_isolated_realtime.db")
+    core = tmp_path / "_isolated_core"
+    (core / "data").mkdir(parents=True)
+    shutil.copy(CORE / "config.yaml", core / "config.yaml")
+    monkeypatch.setattr(rt, "CORE", core)
+    for name, fresh in (("_mk_fail", {"at": None}), ("_breadth_last", {"at": None, "v": None, "fail": None}),
+                        ("_q_cache", {"at": None, "v": None, "fail": []}), ("_etf_refill", {"date": None, "tries": 0}),
+                        ("_mem_from", {"date": None, "old": False})):
+        monkeypatch.setattr(rt, name, fresh, raising=False)
+
+
 def _check_no_violations(violations):
     """护栏的收尾判定: 这一轮里有连外部地址的记录就判失败 — 被测代码把错误吞了的时候, 只有这里报得出来"""
     assert not violations, (f"这个用例连了外部接口({violations[0]}): 外部接口一律用替身 — "
@@ -310,6 +335,37 @@ def _network_guard(request, monkeypatch, violations):
 
     monkeypatch.setattr(socket.socket, "connect", guard)
     monkeypatch.setattr(socket.socket, "connect_ex", guard_ex)
+    # 起 curl 子进程的两个取数入口都不经过 socket.socket.connect, 上面那层拦不到: probe_rt._curl(实时行情的快照 / 涨跌家数 / 腾讯分钟线)
+    # 和 em_api._curl_get(东财行情库在 requests 被挡住时的兜底)。都换成「外部地址记一笔、当没取到」的替身: _curl 回 (0, ""),
+    # _curl_get 抛 RuntimeError(各和断网时一样, 被测代码照走它「取不到」的那条路)。用例自己替换它们的(各 rt 测试文件的夹具)在后, 照常生效。
+    # 2026-12-06 实测: tick() 多调一路涨跌家数之后, 四个旧用例的替身没跟上, 每跑一次就真的连几次东财
+    import em_api
+    import probe_rt
+    real_curl, real_em_curl = probe_rt._curl, em_api._curl_get
+
+    def outside(url):
+        """这个地址是不是要出本机: 是 → 记进违规列表的那一个名字; 回环 → None。
+        地址里取不出主机名的(没写协议的「example.com/x」、空的)也算出去: curl 拿它当主机去连, 不能因为取不出主机名就放行"""
+        host = (urlsplit(str(url)).hostname or "").lower()
+        return None if host and host in local else (host or str(url) or "<空地址>")
+
+    def curl_guard(url, timeout=8, referer=""):
+        bad = outside(url)
+        if bad:
+            violations.append(bad)
+            return 0, ""
+        return real_curl(url, timeout=timeout, referer=referer)
+
+    def em_curl_guard(url, params, timeout=12, headers=None):
+        bad = outside(url)
+        if bad:
+            violations.append(bad)
+            raise RuntimeError(f"测试里不许联网({bad}): 外部接口一律用替身; "
+                               "确实要联网的用例声明 allow_network 夹具")
+        return real_em_curl(url, params, timeout=timeout, headers=headers)
+
+    monkeypatch.setattr(probe_rt, "_curl", curl_guard)
+    monkeypatch.setattr(em_api, "_curl_get", em_curl_guard)
     try:
         yield
     finally:
@@ -324,9 +380,11 @@ def _no_network(request, monkeypatch):
     确实需要联网的用例声明 allow_network 夹具。
     被测代码要是把这个错误吞了(取数函数常常「失败只记一笔」), 用例自己不一定报错 — 所以这里记下每一次违规,
     用例收尾时再判一次。
-    拦不到的(要靠替身): curl 子进程、curl_cffi 这类不走 Python socket 的请求; Windows 上 asyncio 的连接
+    拦不到的(要靠替身): curl_cffi 这类不走 Python socket 的请求; Windows 上 asyncio 的连接
     (ProactorEventLoop 不经过 socket.socket.connect, 2026-12-01 实测护栏一次都没被调到); 开了回环代理
-    (HTTP(S)_PROXY=127.0.0.1:… 这类)时 requests 先连代理, 代理是回环、放行, 护栏等于没有。
+    (HTTP(S)_PROXY=127.0.0.1:… 这类)时 requests 先连代理, 代理是回环、放行, 护栏等于没有; 别的模块自己起的子进程。
+    2026-12-06 起 probe_rt._curl、2026-12-07 起 em_api._curl_get(都是 curl 子进程)也拦: 护栏把它们换成
+    「外部地址记一笔、当没取到」的替身。仓库里起 curl 取数的入口就这两个(搜「"curl"」); 新加一个的话这里要跟上。
     → (夹具的返回值)这次用例里的违规地址列表"""
     violations = []
     with _network_guard(request, monkeypatch, violations):

@@ -126,3 +126,72 @@ def test_declaring_allow_network_lifts_the_guard(allow_network):
 
 def test_guard_is_installed_by_default():
     assert socket.socket.connect.__name__ == "guard" and socket.socket.connect_ex.__name__ == "guard_ex"
+
+
+def test_the_curl_subprocess_helper_is_guarded_too(_no_network, monkeypatch):
+    """probe_rt._curl 起的是 curl 子进程, 不经过 socket.socket.connect — 上面那层拦不到。护栏把它换成「外部地址记一笔、
+    回 (0, "")」(和断网时的返回一样, 不起 curl); 回环放行; 用例自己再替换 _curl 的照常生效(各 rt 测试文件的夹具就是这样)。
+    2026-12-06: tick() 多调一路涨跌家数之后四个旧用例的替身没跟上, 每跑一次就真的连几次东财 — 当时就是从这一层漏的"""
+    import subprocess
+    import probe_rt
+    guarded = probe_rt._curl
+    assert guarded.__name__ == "curl_guard"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("护栏没拦住: 真的起了 curl"))
+    assert guarded("https://push2.eastmoney.com/api/qt/ulist.np/get?fields=f104", timeout=4) == (0, "")
+    assert _no_network == ["push2.eastmoney.com"]
+    _no_network.clear()                                    # 这几回是故意触发的
+    monkeypatch.setattr(probe_rt, "_curl", lambda url, timeout=8, referer="": (200, "罐头"))   # 用例自己的替身在后
+    assert probe_rt._curl("https://x.example/") == (200, "罐头") and _no_network == []
+
+
+def test_curl_guard_in_the_context_manager(monkeypatch):
+    """上下文管理器那一层也验: 进去时装上(外部地址不起 curl、记一笔); 回环放行(真的起 curl, 连不上就回 (0, "")); 出来还原"""
+    import subprocess
+    C = _conftest()
+    import probe_rt
+    real = probe_rt._curl                                  # 这个用例自己的 autouse 护栏装上去的那一层
+    run, calls, seen = subprocess.run, [], []
+    with C._network_guard(types.SimpleNamespace(fixturenames=[]), monkeypatch, seen):
+        inner = probe_rt._curl
+        assert inner is not real
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(1) or pytest.fail("起了 curl"))
+        assert inner("https://qt.gtimg.cn/q=sh000001") == (0, "") and calls == [] and seen == ["qt.gtimg.cn"]
+        seen.clear()                                       # 这一笔是故意触发的: 出 with 之前清掉, 不然收尾判定会判失败
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(1) or run(*a, **k))
+        assert inner("http://127.0.0.1:9/x", timeout=2) == (0, "") and calls == [1] and seen == []
+    assert probe_rt._curl.__name__ == "curl_guard"        # 出了 with 这个用例仍在护栏里(这一层到用例收尾才卸)
+
+
+def test_the_other_curl_subprocess_helper_is_guarded_too(_no_network, monkeypatch):
+    """em_api._curl_get(东财行情库在 requests 被挡住时的兜底)也起 curl 子进程: 同样拦 — 外部地址记一笔、抛 RuntimeError
+    (和 curl 失败时它自己抛的一样, em_api._get 照走「没取到」的那条路, 不真的出去); 回环放行; 用例自己的替身在后照常生效"""
+    import subprocess
+    import em_api
+    guarded = em_api._curl_get
+    assert guarded.__name__ == "em_curl_guard"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("护栏没拦住: 真的起了 curl"))
+    with pytest.raises(RuntimeError, match=r"测试里不许联网\(push2his\.eastmoney\.com\)"):
+        guarded("https://push2his.eastmoney.com/api/qt/stock/kline/get", {"secid": "1.000001"}, timeout=4)
+    assert _no_network == ["push2his.eastmoney.com"]
+    _no_network.clear()                                      # 这几回是故意触发的
+    monkeypatch.setattr(em_api, "_curl_get", lambda url, params, timeout=12, headers=None: {"罐头": 1})   # 用例自己的替身在后
+    assert em_api._curl_get("https://x.example/", {}) == {"罐头": 1} and _no_network == []
+
+
+def test_an_address_without_a_host_name_counts_as_going_out(monkeypatch):
+    """地址里没写协议的(「example.com/x」)、空的: curl 拿它当主机去连, 护栏从地址里取不出主机名 — 不能因为取不出就放行"""
+    import subprocess
+    C = _conftest()
+    import em_api
+    import probe_rt
+    seen = []
+    run = subprocess.run
+    with C._network_guard(types.SimpleNamespace(fixturenames=[]), monkeypatch, seen):
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("起了 curl"))
+        assert probe_rt._curl("example.com/x") == (0, "") and probe_rt._curl("") == (0, "")
+        with pytest.raises(RuntimeError, match="测试里不许联网"):
+            em_api._curl_get("qt.gtimg.cn/q=sh000001", {})
+        assert seen == ["example.com/x", "<空地址>", "qt.gtimg.cn/q=sh000001"], seen
+        seen.clear()                                         # 这几笔是故意触发的: 出 with 之前清掉
+        monkeypatch.setattr(subprocess, "run", run)
+        assert probe_rt._curl("http://localhost:9/x", timeout=1) == (0, "") and seen == []   # 回环照旧放行(连不上就回 (0, ""))

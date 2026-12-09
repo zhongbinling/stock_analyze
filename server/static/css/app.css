@@ -179,3 +179,56 @@ code {
 .mtable .table td, .mtable .table th { font-variant-numeric: tabular-nums; }
 #mTable th, #mTable .mk-nowrap { white-space: nowrap; }
 .mfilter .input { min-width: 0; }                                  /* 事件库筛选栏: 按各自写的宽度排, 不撑成三行 */
+
+/* ---- 实时行情页改版(2026-12-05): 标题行 / 指标卡 / 指数与外围概览 / 分量面板 / 数据表 ---- */
+.rt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px 16px; flex-wrap: wrap; }
+.rt-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rt-tools .input { min-width: 0; }
+/* 指标卡五张: 最小列宽 176px — 卡片窄了自动换行, 不向右溢出; 没数据(空)时整块不占地方 */
+.rt-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr)); gap: 8px 10px; margin: 6px 0 12px; }
+.rt-kpi-grid:empty { display: none; }
+.rtk { min-width: 0; padding: 9px 12px; border: 1px solid var(--grid); border-radius: 10px; background: var(--page); }
+.rtk-l { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rtk-v { font-size: 22px; font-weight: 600; line-height: 1.35; white-space: nowrap; }   /* 大数用比例数字: 不设 tabular */
+.rtk-u { margin-left: 3px; font-size: 12.5px; font-weight: 400; color: var(--ink2); }
+.rtk-x { font-size: 13px; font-weight: 400; color: var(--muted); }
+.rtk-d { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }   /* 情绪那张卡的「开盘 … · 日内 低 ~ 高」在 190px 宽的卡里放不下: 折行, 不截断 */
+.rtk-s { font-size: 12px; color: var(--ink2); line-height: 1.5; overflow-wrap: anywhere; }   /* 说明行同理(实测「开 … · 高 … · 低 …」被截断) */
+.rtk-b { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 10px; font-size: 12px; font-weight: 400;
+         background: var(--grid); color: var(--ink2); vertical-align: 2px; }
+/* 指数概览 / 外围行情: 一格两行(名称 + 涨跌幅 / 点位 … 成交额或行情时间), 最小列宽 150px — 再窄「点位 · 成交额」放不下 */
+.rt-strip-h { margin: 0 0 4px; }
+.rt-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 6px; margin: 0 0 12px; }
+#rtGlobal { grid-template-columns: repeat(auto-fit, minmax(min(178px, 100%), 1fr)); }   /* 外围里有「美元/离岸人民币」这么长的名字: 格子再窄就被省略号截掉(实测), 10 项正好排成 5 + 5 */
+.rt-strip .hint { grid-column: 1 / -1; }
+.rtc { min-width: 0; padding: 5px 10px; border: 1px solid var(--grid); border-radius: 8px; background: var(--page); font-size: 12.5px; }
+.rtc-h { display: flex; justify-content: space-between; gap: 6px; }
+.rtc-n { color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rtc-v { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rtc-s { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.rtc-s span + span { color: var(--ink2); }
+/* 窄屏(视口 ≤ 600px, 卡片不到约 560px): 外围行情 10 项排两列, 名字放不下就在那道斜杠后面折行(名字里的斜杠后面带一个零宽空格) */
+@media (max-width: 600px) {
+  #rtGlobal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rtc-n { white-space: normal; }
+}
+.rt-row { display: flex; gap: 10px; flex-wrap: wrap; }
+/* 情绪分分量: 一行一个分量, 条从中间往两边(正 = 偏多, 红; 负 = 偏空, 绿), 最小列宽 300px */
+.rt-comp { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--grid); border-radius: 10px; background: var(--page); }
+.rt-comp-h { font-size: 13px; color: var(--ink2); }
+.rt-comp-h b { color: var(--ink); font-weight: 600; }
+.rt-comp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 0 18px; margin-top: 4px; }
+.rtc-g { min-width: 0; }
+.rtc-gt { font-size: 12px; color: var(--muted); margin: 4px 0 2px; }
+.rtr { display: grid; grid-template-columns: 84px minmax(0, 1fr) 52px; align-items: center; gap: 8px; font-size: 12.5px; line-height: 1.75; }
+.rtr-l { color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rtr-bar { position: relative; height: 8px; border-radius: 4px; background: var(--grid); }
+.rtr-bar::before { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--axis); }
+.rtr-bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+.rtr-v { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.rt-foot { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; }
+.rt-foot .hint { flex: 1; min-width: 0; }
+.rt-foot .btn { flex: none; }
+.rt-table { max-height: 360px; overflow: auto; margin-top: 8px; border: 1px solid var(--grid); border-radius: 8px; }
+.rt-table .table th, .rt-table .table td { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rt-table thead th { position: sticky; top: 0; background: var(--surface); }

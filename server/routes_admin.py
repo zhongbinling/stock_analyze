@@ -609,6 +609,15 @@ def api_rt_days():
     return jsonify({"days": rt.days(), "recent": rt.recent_days(5)})
 
 
+@bp_admin.get("/api/rt/quotes")
+@require_level(7)
+def api_rt_quotes():
+    """实时行情页的「指数概览 + 外围行情」(2026-12-05): 单独一个请求, 要出网, 不和分时 / 情绪那一路挤在一起;
+    服务端带缓存(盘中 30 秒、其余 120 秒; 指数概览和外围行情两块都没取到的结论只留 10 秒), 哪一路接口不通就少哪一块(missing)"""
+    from server import rt
+    return jsonify(rt.quotes())
+
+
 @bp_admin.get("/api/rt/stats")
 @require_level(7)
 def api_rt_stats():

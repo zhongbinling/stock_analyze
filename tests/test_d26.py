@@ -18,6 +18,8 @@ def env(tmp_path, monkeypatch):
     import server.rt as rt
     monkeypatch.setattr(rt, "RT_DB", tmp_path / "rt.db")
     monkeypatch.setattr(rt, "_mkline_cache", {})
+    # 昨日 ETF 曲线 2026-12-05 起按显示日缓存: 这里的用例对同一个显示日摆不同的分钟线, 缓存要各用例各一份
+    monkeypatch.setattr(rt, "_yday_etf_curve_cache", {})
     core = tmp_path / "c"
     (core / "data").mkdir(parents=True)
     import shutil
@@ -43,11 +45,12 @@ def test_yday_etf_curve_anchored(env):
     mp.setattr(rt, "_mkline", lambda code="sh000001", n=640: bars)
     db = env["core"] / "data" / "sentiment.db"
     c = sqlite3.connect(str(db))
-    c.execute("CREATE TABLE etf_daily(date TEXT, amount REAL)")
-    c.execute("INSERT INTO etf_daily VALUES('2026-10-29', 4.65e7)")   # 465亿=4.65e7千元
+    c.execute("CREATE TABLE etf_daily(code TEXT, date TEXT, amount REAL)")
+    from fetch_etf import ETF_INDEXES
+    c.executemany("INSERT INTO etf_daily VALUES(?,'2026-10-29', ?)", [(x, 4.65e7 / 8) for x in ETF_INDEXES])   # 国家队 8 只合计 465亿=4.65e7千元(要 8 只齐才算)
     c.commit(); c.close()
     r = rt._yday_etf_curve("2026-10-30")
-    assert r["date"] == "2026-10-29" and r["total_yi"] == 465.0
+    assert r["date"] == "2026-10-29" and r["total_yi"] == 465.0 and r["anchor"] == "official"
     pts = list(r["points"].items())
     assert pts[0][1] < pts[-1][1] and pts[-1][1] == 465.0
     vals = [v for _, v in pts]
@@ -78,6 +81,7 @@ def test_latest_carries_yday_etf(server_app, monkeypatch, tmp_path):
     monkeypatch.setattr(rt, "_mkline_cache", {})
     monkeypatch.setattr(rt, "_yday_etf_curve", lambda d: {"date": "2026-10-29",
                                                          "total_yi": 465.0, "points": {}})
+    monkeypatch.setattr(rt, "_yday_curve", lambda d: None)       # 上证的昨日曲线要出网: 这条用例不测它
     st = rt.latest()
     assert st["meta"]["yday_etf"]["total_yi"] == 465.0
 
@@ -93,9 +97,10 @@ def test_yday_etf_prev_mismatch_skips_code(env):
     mp.setattr(rt, "_mkline", lambda code="sh000001", n=640: next(seq, full))
     db = env["core"] / "data" / "sentiment.db"
     import sqlite3 as sq
+    from fetch_etf import ETF_INDEXES
     c = sq.connect(str(db))
-    c.execute("CREATE TABLE IF NOT EXISTS etf_daily(date TEXT, amount REAL)")
-    c.execute("INSERT INTO etf_daily VALUES('2026-10-29', 4.65e7)")
+    c.execute("CREATE TABLE IF NOT EXISTS etf_daily(code TEXT, date TEXT, amount REAL)")
+    c.executemany("INSERT INTO etf_daily VALUES(?,'2026-10-29', ?)", [(x, 4.65e7 / 8) for x in ETF_INDEXES])
     c.commit(); c.close()
     r = rt._yday_etf_curve("2026-10-30")
     assert r is not None and r["date"] == "2026-10-29"     # 仍以多数code基准日

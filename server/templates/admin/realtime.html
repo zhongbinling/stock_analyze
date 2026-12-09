@@ -2,8 +2,8 @@
 {% block title %}实时行情 · {{ app_name }}{% endblock %}
 {% block content %}
 <section class="card">
-  <h2>实时行情 <span class="hint" id="rtState">加载中…</span>
-    <span style="float:right;font-size:12px" class="hint">
+  <h2 class="rt-head">实时行情 <span class="hint" id="rtState">加载中…</span>
+    <span class="rt-tools hint">
       <label class="chk"><input type="checkbox" id="rtEnabled" checked> 采集开关(交易时段)</label>
       回看 <input class="input" id="rtDate" type="date" style="width:140px">
       <button class="btn small" id="btnDay">查看</button>
@@ -15,40 +15,114 @@
   <div id="bannerReplay" class="hint" style="display:none;padding:4px 8px;border:1px dashed var(--line,#bbb);border-radius:6px;margin-bottom:6px">
     回看模式
   </div>
+  <div class="rt-kpi-grid" id="rtKpis"></div>
+  <div id="rtIdxWrap" style="display:none">
+    <div class="rt-strip-h hint" id="rtIdxHead"></div>
+    <div class="rt-strip" id="rtIdx"></div>
+  </div>
+  <div id="rtGlobalWrap" style="display:none">
+    <div class="rt-strip-h hint" id="rtGlobalHead"></div>
+    <div class="rt-strip" id="rtGlobal"></div>
+  </div>
   <div id="chartMain" style="height:660px"></div>
-  <div style="display:flex;gap:10px;flex-wrap:wrap">
+  <div class="rt-row">
     <div id="chartScore" style="height:240px;flex:1;min-width:300px"></div>
     <div id="chartScoreZoom" style="height:240px;flex:1;min-width:300px"></div>
     <div id="chartEtf" style="height:240px;flex:1;min-width:280px"></div>
   </div>
-  <p class="hint">分时=采样点(盘中15s/档) · 实时情绪与收盘评分同口径(R2算法) · ETF=8只国家队当日累计成交额 vs 昨日总量 · 盘后与节假日自动停采, 历史日可回看</p>
+  <div class="rt-row">
+    <div id="chartPool" style="height:240px;flex:1;min-width:300px"></div>
+    <div id="chartBreadth" style="height:240px;flex:1;min-width:300px"></div>
+    <div id="chartLadder" style="height:240px;flex:1;min-width:260px"></div>
+  </div>
+  <div class="rt-comp" id="rtComp"></div>
+  <div class="rt-foot">
+    <button class="btn small" id="btnTable" type="button">数据表</button>
+    <span class="hint">分时 = 采样点按分钟对齐(盘中 15 秒一档) · 实时情绪与收盘评分同口径(R2 算法) · ETF = 国家队口径的 8 只宽基 ETF 当日累计成交额 vs 昨日总量
+      (和行情库的「宽基 ETF 成交额」是同一组; 2026-12 这次改版之前采的是另一组 8 只, 回看那些日子时昨日按前一天采到的同一组比) ·
+      跌停 / 炸板 / 连板梯队、涨跌家数、深市成交额、情绪分分量是 2026-12 这次改版之后才采的(之前的存档没有这些: 分时图上写明「这一天的存档里没有」,
+      指标卡改用行情库里的收盘值) · 盘后与节假日自动停采, 历史日可回看 ·
+      指数概览和外围行情取自腾讯 / 新浪的公开接口, 以行情自己的时间为准(美股是美东时间); 实时概览里指数的成交额是接口给的口径(上证 = 沪市合计,
+      深证成指 / 深证综指 = 深市合计, 创业板指 = 创业板全板块, 别的指数没有逐一核对过); 回看时的成交额取自行情库, 深证成指 / 创业板指是成分股口径, 和实时概览的不同</span>
+  </div>
+  <div class="rt-table" id="rtTable" style="display:none"></div>
 </section>
 
 <script src="{{ url_for('static', filename='js/echarts.min.js') }}"></script>
 <script>
+// 实时行情页改版(2026-12-05, docs/开发计划-实时行情页.md): 指标卡 / 指数概览 / 外围行情 / 涨停结构与涨跌家数的分时 / 连板梯队 /
+// 情绪分分量 / 数据表。页面脚本的行为测试在 tests/rt_page_behavior.js(手写的 ECharts 桩)和 tests/rt_page_echarts_real.js(真 ECharts)
 const CSRF = document.querySelector('meta[name="csrf-token"]').content;
 const $ = id => document.getElementById(id);
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const charts = {main: null, score: null, etf: null};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const charts = {};
 let viewDate = null;                       // null=当日实时
-const theme = () => (document.documentElement.dataset.theme === 'dark' ? 'dark' : null);
+let cur = null, curQuotes = null, showTable = false, quotesBusy = false, quotesErr = null, shownReplay = false;   // cur: 最近一次拿到的数据(切主题时拿它重画, 不再出网)
+// quotesErr: 行情概览那一个请求的错(带着状态码 — 404 = 服务还没重启, 没有 /rt/quotes 这个接口); shownReplay: 页面上现在是不是回看某一天
 
-function chartOpt(el) {
+// ── 配色: 应用现有的色板。序列色固定顺序(蓝 / 红 / 紫 / 琥珀 / 青, 和宏观策略页同一套校验过的顺序, 末尾加一个橙给「V1 对照」—
+//    橙和紫的分离度另过了校验); 每次画图时读页面的主题变量 — 文字、网格、涨跌的方向色跟着昼夜主题走 ──
+const PAL = {light: ['#2a78d6', '#e34948', '#6250d6', '#eda100', '#1baf7a', '#eb6834'],
+             dark: ['#3987e5', '#e66767', '#6250d6', '#bf880f', '#199e70', '#d95926']};
+const FALLBACK = {
+  light: {ink: '#0b0b0b', ink2: '#52514e', muted: '#898781', grid: '#e1e0d9', axis: '#c3c2b7', surface: '#fcfcfb', red: '#e34948', aqua: '#1baf7a'},
+  dark: {ink: '#f0efec', ink2: '#c3c2b7', muted: '#898781', grid: '#2c2c2a', axis: '#383835', surface: '#1a1a19', red: '#e66767', aqua: '#199e70'}};
+const mode = () => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
+function theme() {
+  const m = mode();
+  const css = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+  const T = {mode: m, pal: PAL[m]};
+  for (const k of ['ink', 'ink2', 'muted', 'grid', 'axis', 'surface', 'red', 'aqua'])
+    T[k] = ((css && css.getPropertyValue('--' + k)) || '').trim() || FALLBACK[m][k];
+  return T;
+}
+function chartOpt() {
   return {animation: false, backgroundColor: 'transparent',
           textStyle: {fontFamily: 'inherit'}};
 }
-function axisCommon() {
-  const c = theme() === 'dark' ? '#8a8f98' : '#898781';
-  return {axisLabel: {color: c}, splitLine: {lineStyle: {color: theme() === 'dark' ? '#2a2d33' : '#eee'}}};
-}
-function render(data) {
+// 图在代码里叫短名, 页面上的容器是另一个 id(改版第一版图名和容器 id 混着用, 真浏览器里 echarts.init 拿到的是 null —
+// 沙箱里随手就造了一个假元素, 没露出来; 现在沙箱只认模板里真有的 id)
+const CHART_IDS = {main: 'chartMain', score: 'chartScore', zoom: 'chartScoreZoom', etf: 'chartEtf',
+                   pool: 'chartPool', breadth: 'chartBreadth', ladder: 'chartLadder'};
+const chart = name => charts[name] || (charts[name] = echarts.init($(CHART_IDS[name])));
+
+// ── 数的写法 ──
+const num = (v, d = 2) => (v == null || isNaN(v) ? '--' : Number(v).toFixed(d));
+const sgn = (v, d = 2) => {                    // 带正负号; 四舍五入之后是 0 的不带负号(「-0.00%」看着别扭)
+  if (v == null || isNaN(v)) return '--';
+  const s = Number(v).toFixed(d);
+  return Number(s) === 0 ? (0).toFixed(d) : (v > 0 ? '+' : '') + s;
+};
+const dir = v => (v == null || isNaN(v) || v === 0 ? '' : v > 0 ? 'mk-up' : 'mk-down');   // 只表示方向: 涨红跌绿
+const splitYi = v => (v == null || isNaN(v) ? ['--', '']
+  : Math.abs(v) >= 10000 ? [(v / 10000).toFixed(2), '万亿'] : [Math.round(v).toLocaleString('en-US'), '亿']);
+const yiText = v => { const [a, u] = splitYi(v); return a + (u ? ' ' + u : ''); };
+const yi0 = v => (v == null ? '--' : Number(v).toFixed(0) + ' 亿');       // 提示框里的累计额
+const yi1 = v => (v == null ? '--' : Number(v).toFixed(1) + ' 亿');
+const lastOf = (A, key, back = 30) => {          // 最后一个带着这项数据的槽: 从最后一个有价格的槽往回找(盘中它后面的槽还空着),
+  let end = A.length - 1;                        // 只往回找 back 分钟 — 更早的不当成「现在」
+  while (end >= 0 && A[end].close == null) end--;
+  for (let i = end; i >= 0 && i >= end - back; i--) if (A[i][key] != null) return A[i][key];
+  return null;
+};
+const mmdd = t => {                              // 行情自己的时刻 → 「月-日 时:分」(认不出原样给)
+  const s = String(t || '');
+  if (/^\d{14}$/.test(s)) return `${s.slice(4, 6)}-${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}`;   // 20261204161427
+  const m = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[ T]|)(\d{2}:\d{2})/.exec(s);                                 // 2026-12-04 16:48 / 2026/12/04 18:31
+  return m ? `${m[2]}-${m[3]} ${m[4]}` : s;
+};
+
+// ── 采样点按分钟对齐 ──
+function align(data) {
   // D1-25: 渲染窗 09:30~15:00(剔盘中启动的盘前tick/尾部), 累计序列显示
   // 单调化(cummax, 源毛刺回退不进图)
   const cummax = (arr) => { let m = -Infinity; return arr.map(v =>
     v == null ? null : (m = Math.max(m, v))); };
   const S = (data.samples || []).filter(x => x.t >= '09:30' && x.t <= '15:01');
   // 定轴断块: 全日固定242分钟槽(09:30~11:30 + 13:00~15:00, 剔午休·同花顺
-  // 口径) — 轴恒满幅, 曲线到当前时点自然截止; 同分钟多tick取末值对齐槽
+  // 口径) — 轴恒满幅, 曲线到当前时点自然截止; 同分钟多tick取末值对齐槽。
+  // 对齐后的元素带的是槽自己的时刻(HH:MM): 15 秒一档的原始存档里样本自己的时刻带秒, 拿它去取昨日曲线、
+  // 当类目都对不上(改版前这类存档日的昨日两条线是空的、分钟量柱一根不画)
   const SLOTS = (() => {
     const out = [];
     for (let t = 9 * 60 + 30; t <= 11 * 60 + 30; t++)
@@ -59,148 +133,443 @@ function render(data) {
   })();
   const bySlot = new Map();                     // 槽 → 该分钟末值样本
   for (const x of S) bySlot.set(x.t.slice(0, 5), x);
-  const A = SLOTS.map(t => bySlot.get(t) || {t});   // 242槽对齐数组(缺槽null字段)
-  // D1-27: 同花顺式时间轴 — 半小时刻度(:00/:30) + 竖虚线
+  const A = SLOTS.map(t => { const x = bySlot.get(t); return x ? Object.assign({}, x, {t}) : {t}; });   // 242槽对齐数组(缺槽null字段)
+  let last = {};                                // 最后一个有价格的槽
+  for (let i = A.length - 1; i >= 0; i--) if (A[i].close != null) { last = A[i]; break; }
+  return {S, SLOTS, A, last, meta: data.meta || {}, cummax};
+}
+
+// ── 指标卡 ──
+const shQuote = () => ((curQuotes && curQuotes.idx) || []).find(x => x.code === 'sh000001') || null;
+const quoteDay = q => {                         // 上证那条行情属于哪一天('YYYY-MM-DD'): 和显示日同一天才拿它当开高低收
+  const s = String((q || {}).t || '');
+  return /^\d{14}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`
+    : (/^\d{4}[-/]\d{2}[-/]\d{2}/.test(s) ? s.slice(0, 10).replace(/\//g, '-') : null);
+};
+function renderKpis(data, D) {
+  const {A, last, meta} = D, out = [];
+  const tile = (label, value, delta, sub, sub2) => `<div class="rtk"><div class="rtk-l">${esc(label)}</div>
+    <div class="rtk-v">${value}</div><div class="rtk-d ${delta.cls || ''}">${delta.html || ''}</div>
+    <div class="rtk-s">${sub || ''}</div><div class="rtk-s">${sub2 || ''}</div></div>`;
+  // ① 上证指数。开高低收: 行情库里那一天的(更新链跑完才有) → 实时概览里同一交易日的 → 采样点里推(日内到此刻为止的)
+  const pc = meta.prev_close, c = last.close;
+  const chg = (pc && c != null) ? c - pc : null, pct = (pc && c != null) ? (c / pc - 1) * 100 : null;
+  const q = (!viewDate && quoteDay(shQuote()) === data.date) ? shQuote() : null;
+  const filled = A.filter(x => x.close != null);
+  const o = meta.day ? meta.day.open : (q ? q.open : (filled[0] || {}).close);
+  // 高 / 低: 行情库里那一天的 → 否则取「采样点里的」和「行情概览里的」两边更外面的那一个(两处都是到此刻为止的最高 / 最低, 真值只会更外面)。
+  // 以前只认行情概览: 它在服务端缓存 30 秒, 指标卡上的「高」会比主图上的最高点还低。两处都没有(开盘前的报文里是 0、新页面配还没重启的旧服务)
+  // 按各分钟的收盘推(只会偏小, 不会偏大)
+  const extreme = (cmp, ...vs) => { const ok = vs.filter(v => v != null); return ok.length ? cmp(...ok) : null; };
+  const fromClose = cmp => (filled.length ? cmp(...filled.map(x => x.close)) : null);
+  const h = meta.day ? meta.day.high : extreme(Math.max, lastOf(A, 'hi', 5), q && q.high, fromClose(Math.max));
+  const l = meta.day ? meta.day.low : extreme(Math.min, lastOf(A, 'lo', 5), q && q.low, fromClose(Math.min));
+  const amp = (pc && h != null && l != null) ? (h - l) / pc * 100 : null;
+  out.push(tile('上证指数', num(c), {cls: dir(chg), html: `${sgn(chg)} <span class="rtk-x">(${sgn(pct)}%)</span>`},
+    `开 ${num(o)} · 高 ${num(h)} · 低 ${num(l)}`, `振幅 ${num(amp)}% · 昨收 ${num(pc)}`));
+  // ② 成交额。两市 = 上证 + 深市; 基准 = 昨日同一时刻(昨日上证曲线 × 昨日两市对上证的比例 — 两个市场分时的量的形状几乎一样)。
+  //    深市的数有、昨天深市的基准没有(行情库里缺那一行)→ 只能比上证的: 拿两市的今数去比上证的昨数会差出一倍
+  const amt = lastOf(A, 'cumamt', 5), amt2 = lastOf(A, 'amt2', 5);
+  // 「昨日同时刻的两市」= 昨日上证同一时刻 × 昨日两市对上证的比例: 昨日两市的数都在才算得出来。只有深市的 → 只能比上证的
+  // (以前只看深市的在不在: 昨日上证那一行缺的时候, 拿两市的今数去比上证的昨数, 差出去一倍多)
+  const has2 = amt2 != null && meta.prev_amt != null && meta.prev_amt2 != null;
+  const total = amt != null ? amt + (has2 ? amt2 : 0) : null;
+  const yd = (meta.yday || {}).points || null;
+  const scale = (meta.prev_amt && meta.prev_amt2) ? 1 + meta.prev_amt2 / meta.prev_amt : 1;
+  const at = (yd && last.t) ? yd[last.t] : null;                    // 昨日同一时刻(上证)
+  const base = (at != null && has2) ? at * scale : at;              // 昨日同一时刻(同口径)
+  const prevTotal = meta.prev_amt ? meta.prev_amt * (has2 ? scale : 1) : null;
+  const done = last.t >= '14:55';                                   // 这一天基本走完了: 不再「预估」
+  const same = !done && at != null;                                 // 盘中且拿得到昨日同一时刻的数: 才比「同时刻」; 否则比昨日全天
+  const pctOf = (a, b) => (a != null && b) ? (a / b - 1) * 100 : null;
+  const vs = pctOf(total, base), vsAll = pctOf(total, prevTotal);
+  const proj = (same && total != null && prevTotal) ? total / base * prevTotal : null;
+  const [tv, tu] = splitYi(total);
+  out.push(tile(has2 ? '两市成交额' : '上证成交额', `${tv}<span class="rtk-u">${tu}</span>`,
+    {cls: dir(same ? vs : vsAll), html: `${same ? '较昨日同时刻' : '较昨日全天'} ${sgn(same ? vs : vsAll)}%`},
+    has2 ? `沪 ${yiText(amt)} · 深 ${yiText(amt2)}`
+      : (amt2 != null ? `沪 ${yiText(amt)} · 深 ${yiText(amt2)} · ${meta.prev_amt == null ? '昨日两市的数行情库里不齐' : '昨日深市的数行情库里还没有'}`
+                      : '这一天的存档里没有深市的数'),
+    prevTotal ? `昨日全天 ${yiText(prevTotal)}${proj != null ? ` · 预计全天 ${yiText(proj)}` : ''}` : ''));
+  // ③ 实时情绪: 和收盘评分同口径。V1 对照; 更新链跑完之后库里那一天的评分
+  const scores = A.map(x => x.score).filter(v => v != null);
+  out.push(tile('实时情绪', `${sgn(lastOf(A, 'score', 5), 1)}<span class="rtk-b">${esc(lastOf(A, 'stage', 5) || '')}</span>`,
+    {html: `开盘 ${sgn(scores.length ? scores[0] : null, 1)} · 日内 ${sgn(scores.length ? Math.min(...scores) : null, 1)} ~ ${sgn(scores.length ? Math.max(...scores) : null, 1)}`},
+    `V1 对照 ${sgn(lastOf(A, 'v1', 5), 1)}`,
+    data.comps && data.comps.stored != null ? `当日收盘评分 ${sgn(data.comps.stored, 1)}` : ''));
+  // ④ 涨停结构 / ⑤ 市场宽度。采样点里的是盘中采的; 行情库里有那一天的收盘值(mood_raw)。
+  //    盘中、或者收盘值还没有(收盘后更新链没跑): 用采样点里的。走完的一天(回看、休市时显示的存档)以收盘值为准 —
+  //    盘中采的接力率系统性偏低(12-04 采到 11.5, 收盘值 18.4; 12-02 是 18.8 对 62.5), 走完的一天还拿它当数就是错的;
+  //    收盘值里缺的那一项才用采样点里的, 哪一项是收盘值要注明
+  const mood = meta.mood || {};
+  const finished = !data.live;
+  const pick = (k, mk, st) => {
+    const v = lastOf(A, k), m = mood[mk];
+    if (finished && m != null) { st.close++; return m; }       // 走完的一天: 收盘值优先
+    if (v != null) { st.tick++; return v; }
+    if (m != null) st.close++;
+    return m;                                                  // 都没有: undefined → 「--」
+  };
+  const noteOf = (st, what) => (st.close ? (st.tick ? '含收盘值(行情库)' : '收盘值(行情库)') : (st.tick ? '' : `这一天的存档里没有${what}`));
+  const s1 = {tick: 0, close: 0};
+  const zt = pick('zt', 'zt_count', s1), dt = pick('dt', 'dt_count', s1), zb = pick('zb', 'zb_rate', s1), lb = pick('lb', 'lb_max', s1), jl = pick('jl', 'jl_rate', s1);
+  out.push(tile('涨停 / 跌停', `${num(zt, 0)}<span class="rtk-u">/ ${num(dt, 0)}</span>`,
+    {html: `炸板率 ${num(zb, 1)}%`}, `最高 ${num(lb, 0)} 板 · 接力率 ${num(jl, 1)}%`, noteOf(s1, '涨停结构')));
+  const s2 = {tick: 0, close: 0};
+  const up = pick('up', 'up_count', s2), down = pick('down', 'down_count', s2), flat = lastOf(A, 'flat');
+  const all = (up != null && down != null) ? up + down + (flat || 0) : null;
+  out.push(tile('上涨 / 下跌家数', `${num(up, 0)}<span class="rtk-u">/ ${num(down, 0)}</span>`,
+    {cls: dir((up != null && down != null) ? up - down : null), html: `上涨占比 ${num(all ? up / all * 100 : null, 1)}%`},
+    `平盘 ${num(flat, 0)} · 涨跌比 ${num((up != null && down) ? up / down : null, 2)}`, noteOf(s2, '涨跌家数')));
+  $('rtKpis').innerHTML = out.join('');
+}
+
+// ── 指数概览 / 外围行情(回看某一天时: 指数概览用行情库里那一天的收盘, 外围不显示 — 库里没有) ──
+// 一格两行: 上面「名称 + 涨跌幅」, 下面「点位 … 成交额 / 行情时间」(两头对齐 — 排成一串放不下会被截断)
+const cell = (name, val, pct, sub) => `<div class="rtc"><div class="rtc-h"><span class="rtc-n">${esc(name).replace(/\//g, '/​')}</span>` +   // 斜杠后面留一个折行的位置(窄屏用)
+  `<span class="rtc-v ${dir(pct)}">${sgn(pct)}%</span></div>` +
+  `<div class="rtc-s"><span>${val == null ? '' : esc(val)}</span><span>${sub == null ? '' : esc(sub)}</span></div></div>`;
+// 回看时的成交额取自行情库(index_daily): 深证成指 / 创业板指是它们自己成分股的, 实时概览里(腾讯的口径)是全市场 / 全板块的 —
+// 同一天两种模式下这两个指数的数差一倍(12-04 深证成指 5,689 亿对 1.09 万亿), 所以写明; 别的指数两边一致
+const CONSTITUENT = new Set(['sz399001', 'sz399006']);
+function renderStrips(data) {
+  const idxW = $('rtIdxWrap'), glbW = $('rtGlobalWrap');
+  if (viewDate) {
+    glbW.style.display = 'none';
+    idxW.style.display = '';
+    $('rtIdxHead').textContent = `指数概览 · ${data.date} 收盘(行情库里有的那几个; 深证成指 / 创业板指的成交额是成分股口径, 和实时概览的口径不同)`;
+    $('rtIdx').innerHTML = ((data.meta || {}).idxs || []).map(x =>
+      cell(x.name, num(x.close), x.pct, x.amt != null ? yiText(x.amt) + (CONSTITUENT.has(x.code) ? ' 成分股' : '') : '')).join('')
+      || '<div class="hint">行情库里没有这一天的指数收盘</div>';
+    return;
+  }
+  // 页面已经是新的、服务还没重启(模板即时生效, server/ 下的模块要重启): 没有 /rt/quotes 这个接口, 回 404 — 如实说, 不说成「接口没取到」
+  const noService = !!(quotesErr && quotesErr.status === 404);
+  // 还一次都没回来过(curQuotes 和错都是空的): 写「取数中」— 以前每回打开页面这两块都先闪一下「暂不可用」, 过一秒才换成数
+  const none = what => `<div class="hint">${noService ? `${what}: 服务还没重启, 没有这个接口`
+    : (curQuotes || quotesErr ? `${what}暂不可用(行情接口没取到)` : `${what}取数中…`)}</div>`;
+  const q = curQuotes || {}, idx = q.idx || [], glb = q.global || [];
+  idxW.style.display = '';
+  const sh = shQuote();
+  $('rtIdxHead').textContent = `指数概览${sh ? ' · 行情时间 ' + mmdd(sh.t) : ''}`;
+  $('rtIdx').innerHTML = idx.length ? idx.map(x => cell(x.name, num(x.price), x.pct, x.amt != null ? yiText(x.amt) : '')).join('')
+    : none('指数概览');
+  glbW.style.display = '';
+  $('rtGlobalHead').textContent = '外围行情 · 美股 / 恒生 / A50 期货 / 汇率 / 商品(后面是行情自己的时间)';
+  $('rtGlobal').innerHTML = glb.length ? glb.map(x => cell(x.name, num(x.price, x.price < 10 ? 4 : 2), x.pct, x.t ? mmdd(x.t) : '')).join('')
+    : none('外围行情');
+}
+
+// ── 情绪分分量: 条 = 分量在滚动窗口里的分位(−100 ~ +100), 右边是它对「今日合成」的贡献 ──
+const COMP_GROUPS = [['涨停结构', ['zt_count', 'dt_count', 'zb_rate', 'lb_max', 'jl_rate']], ['量能', ['vol_total', 'vr']],
+                     ['动量', ['rsi', 'chg', 'gap', 'kr']], ['位置', ['bias20', 'bias60', 'close']], ['波动', ['amp']]];
+function renderComp(data, T) {
+  const c = data.comps, el = $('rtComp');
+  if (c === undefined) {                           // 旧的服务不给了: 页面已经是新的、服务还没重启
+    el.innerHTML = '<div class="rt-comp-h">情绪分分量</div><div class="hint">服务还没重启, 接口还不给分量</div>';
+    return;
+  }
+  if (!c || !c.values || !Object.keys(c.values).length) {
+    el.innerHTML = '<div class="rt-comp-h">情绪分分量</div><div class="hint">这一天没有分量数据</div>';
+    return;
+  }
+  const wsum = Object.keys(c.values).reduce((a, k) => a + (c.weights[k] || 0), 0);
+  const contrib = k => (wsum > 0 && c.values[k] != null) ? c.values[k] * (c.weights[k] || 0) / wsum : null;
+  const head = `情绪分分量 · ${c.source === 'tick' ? '盘中最新采样点' : '当日收盘(行情库)'} · 今日合成(平滑前) <b>${sgn(c.raw, 1)}</b>`
+    + (c.stored != null ? ` → 当日评分 <b>${sgn(c.stored, 1)}</b>` : '');
+  el.innerHTML = `<div class="rt-comp-h">${head}</div><div class="rt-comp-grid">` + COMP_GROUPS.map(([g, keys]) => {
+    const rows = keys.filter(k => k in c.values).map(k => {
+      const v = c.values[k], w = c.weights[k] || 0, half = Math.min(50, Math.abs(v) / 2);
+      return `<div class="rtr" title="${esc(c.labels[k] || k)}: 分位分 ${sgn(v, 1)} · 权重 ${num(w * 100, 0)}% · 对今日合成的贡献 ${sgn(contrib(k), 1)}">` +
+        `<span class="rtr-l">${esc(c.labels[k] || k)}</span>` +
+        `<span class="rtr-bar"><i style="${v >= 0 ? `left:50%;background:${T.red}` : `right:50%;background:${T.aqua}`};width:${half}%"></i></span>` +
+        `<span class="rtr-v">${sgn(v, 1)}</span></div>`;
+    }).join('');
+    return rows ? `<div class="rtc-g"><div class="rtc-gt">${esc(g)}</div>${rows}</div>` : '';
+  }).join('') + '</div>';
+}
+
+// ── 数据表(按分钟对齐的全部序列; 默认收起) ──
+const TABLE_COLS = [['上证', x => num(x.close)], ['涨跌幅%', x => sgn(D0.pc ? (x.close / D0.pc - 1) * 100 : null)],
+  ['分钟量(万手)', x => D0.vol[x.t] == null ? '--' : D0.vol[x.t].toFixed(1)], ['上证累计额(亿)', x => num(x.cumamt, 1)],
+  ['深市累计额(亿)', x => num(x.amt2, 1)], ['情绪分', x => sgn(x.score, 1)], ['V1', x => sgn(x.v1, 1)],
+  ['涨停', x => num(x.zt, 0)], ['跌停', x => num(x.dt, 0)], ['上涨', x => num(x.up, 0)], ['下跌', x => num(x.down, 0)]];
+let D0 = {};                                   // 画数据表要用的几样(对齐后的槽 / 昨收 / 分钟量), render() 里记下
+function renderTable() {
+  const el = $('rtTable');
+  if (!showTable || !cur) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  el.innerHTML = '<table class="table"><thead><tr><th>时间</th>' + TABLE_COLS.map(c => `<th>${esc(c[0])}</th>`).join('') +
+    '</tr></thead><tbody>' + D0.A.filter(x => x.close != null).map(x => `<tr><td>${esc(x.t)}</td>` +
+    TABLE_COLS.map(c => `<td>${c[1](x)}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+}
+
+function render(data, blank) {
+  cur = blank ? null : data;                     // blank: 接口出错时拿来清图的占位数据 — 不记成「最近一次拿到的数据」(见 load 的 catch)
+  const T = theme();
+  const D = align(data), S = D.S, SLOTS = D.SLOTS, A = D.A, last = D.last, meta = D.meta, cummax = D.cummax;
+  // D1-27: 同花顺式时间轴 — 半小时刻度(:00/:30) + 竖虚线(用户要的样子, 留着)
   const TICKS = new Set(['09:30', '10:00', '10:30', '11:00', '11:30',
                          '13:00', '13:30', '14:00', '14:30', '15:00']);
-  const thsIv = (i, v) => TICKS.has(v.slice(0, 5))
-    && (i === 0 || ts[i - 1].slice(0, 5) !== v.slice(0, 5));
+  const hmOf = v => v.slice(0, 5);
+  const thsIv = (i, v) => TICKS.has(hmOf(v))
+    && (i === 0 || hmOf(ts[i - 1]) !== hmOf(v));
+  // 午休两头的 11:30 和 13:00 是挨着的两个类目(中间只隔一根柱子的宽度), 各自居中写在自己的刻度上会叠成一团 —
+  // 12-08 对着真实渲染看: 七张图的时间轴中间都是「1130:00」(主图上也是)。13:00 写到第二行去
   const thsX = (visible) => ({type: 'category', data: ts, show: visible,
-    axisLine: { lineStyle: { color: '#898781' } }, axisTick: { show: visible, interval: thsIv },
-    axisLabel: visible ? { color: '#898781', interval: thsIv, formatter: v => v.slice(0, 5) } : undefined,
-    splitLine: { show: visible, interval: thsIv,
-                 lineStyle: { color: theme() === 'dark' ? '#2a2d33' : '#e8e8e8', type: 'dashed' } }});
+    axisLine: { lineStyle: { color: T.axis } }, axisTick: { show: visible, interval: thsIv },
+    axisLabel: visible ? {color: T.muted, interval: thsIv, lineHeight: 14,
+                          formatter: v => (hmOf(v) === '13:00' ? '\n13:00' : hmOf(v))} : undefined,
+    splitLine: {show: visible, interval: thsIv,
+                 lineStyle: { color: T.grid, type: 'dashed' } }});
 
   const ts = SLOTS;
-  const last = S[S.length - 1] || {};
-  const meta = data.meta || {};
-  // ── 图1: 上证分时(上价格/下量额双grid, 同花顺式 D1-23b) ──
+  const tipKey = c => `<i style="display:inline-block;width:14px;height:2px;background:${c};vertical-align:middle;margin:0 6px 3px 0"></i>`;
+  const tipRow = (c, val, name) => `<div style="white-space:nowrap">${tipKey(c)}<b>${val}</b> <span style="color:${T.muted}">${esc(name)}</span></div>`;
+  const pc = meta.prev_close;
+  const pctOf = c => (pc && c != null) ? `(${sgn((c / pc - 1) * 100)}%)` : '';
+  // ── 图1: 上证分时(上价格/下量额双grid, 同花顺式 D1-23b)。价格那条带上「昨日同时刻」(同一个分钟槽上的昨日收盘价) ──
   const vols = [];                                   // 分钟量(万手, cumvol差分跨缺槽携带)
-  let pv = null, pc = null;
+  let pv = null, pc2 = null;
+  const volAt = {}, volUp = {};                      // volUp: 这一根柱子是不是红的(和上一分钟比) — 提示框里的色块和柱子是同一条规则
   for (const x of A) {
     if (x.cumvol != null) {
-      vols.push(pv != null                           // 首样本cumvol为开盘累计, 差分=假尖峰
-        ? {value: [x.t, Math.max(0, (x.cumvol - pv) / 1e4)],
-           itemStyle: {color: x.close != null && pc != null && x.close >= pc ? '#e34448' : '#1baf7a'}}
-        : {value: [x.t, null]});
-      pv = x.cumvol; pc = x.close;
+      const v = pv != null                           // 首样本cumvol为开盘累计, 差分=假尖峰
+        ? Math.max(0, (x.cumvol - pv) / 1e4) : null;
+      const up = x.close != null && pc2 != null && x.close >= pc2;
+      volAt[x.t] = v; volUp[x.t] = up;
+      vols.push({value: [x.t, v], itemStyle: {color: up ? T.red : T.aqua}});
+      pv = x.cumvol; pc2 = x.close;
     } else vols.push({value: [x.t, null]});
   }
   const yd = (meta.yday && meta.yday.points) || null;   // 昨日累计额(官方额锚定)
   const ydLine = A.map(x => yd ? (yd[x.t] ?? null) : null);
-  charts.main = charts.main || echarts.init($('chartMain'), theme());
-  charts.main.setOption({
+  const ypx = (meta.yday && meta.yday.px) || null;      // 昨日同一时刻的点位
+  const ypxLine = A.map(x => ypx ? (ypx[x.t] ?? null) : null);
+  const tipMain = i => {
+    const x = A[i] || {}, yv = yd ? yd[x.t] : null;
+    return `<b>${esc(x.t)}</b>` +
+      tipRow(T.pal[0], num(x.close), `上证 ${pctOf(x.close)}`) +
+      (ypx && ypx[x.t] != null ? tipRow(T.muted, num(ypx[x.t]), '昨日同时刻') : '') +
+      tipRow(T.pal[3], yi0(x.cumamt),
+             `今日累计额${(yv != null && x.cumamt != null) ? ` · 昨日同时刻 ${sgn((x.cumamt / yv - 1) * 100)}%` : ''}`) +
+      tipRow(volAt[x.t] != null ? (volUp[x.t] ? T.red : T.aqua) : T.muted,
+             volAt[x.t] != null ? volAt[x.t].toFixed(1) + ' 万手' : '--', '分钟量');
+  };
+  chart('main').setOption({
     ...chartOpt(),
     grid: [{left: 56, right: 56, top: 28, height: 210},        // 价格
            {left: 56, right: 56, top: 272, height: 110},       // 累计额(今/昨)
            {left: 56, right: 56, top: 416, height: 180}],      // 分钟量(独立刻度)
-    legend: {data: ['上证', '分钟量(万手)', '今日累计额(亿)', '昨日累计额(亿)'],
-             textStyle: {fontSize: 11}},
-    tooltip: {trigger: 'axis'},
-    axisPointer: {link: [{xAxisIndex: 'all'}]},
+    legend: {data: ['上证', '昨日同时刻', '今日累计额(亿)', '昨日累计额(亿)', '分钟量(万手)'],
+             textStyle: {fontSize: 11, color: T.ink2}, itemWidth: 16, itemHeight: 8},
+    tooltip: {trigger: 'axis', formatter: ps => tipMain(ps[0].dataIndex), transitionDuration: 0},
+    axisPointer: {link: [{xAxisIndex: 'all'}], lineStyle: {color: T.axis}},
     xAxis: [Object.assign({}, thsX(false), {gridIndex: 0}),   // D1-27: 同花顺刻度
             Object.assign({}, thsX(false), {gridIndex: 1}),
             Object.assign({}, thsX(true), {gridIndex: 2})],
-    yAxis: [{type: 'value', scale: true, name: '指数', gridIndex: 0,
-             axisLabel: {color: '#898781'}},
-            {type: 'value', gridIndex: 1, name: '亿',
-             axisLabel: {color: '#898781'}, splitLine: {show: false}},
-            {type: 'value', gridIndex: 2, name: '万手',
-             axisLabel: {color: '#898781'}, splitLine: {show: false}}],
+    yAxis: [{type: 'value', scale: true, gridIndex: 0, name: '指数', nameTextStyle: {color: T.muted},
+             axisLabel: {color: T.muted}, splitLine: {lineStyle: {color: T.grid}}},
+            {type: 'value', gridIndex: 1, name: '亿', nameTextStyle: {color: T.muted},
+             axisLabel: {color: T.muted}, splitLine: {show: false}},
+            {type: 'value', gridIndex: 2, name: '万手', nameTextStyle: {color: T.muted},
+             axisLabel: {color: T.muted}, splitLine: {show: false}}],
     series: [
       {name: '上证', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
        data: A.map(x => x.close ?? null), showSymbol: false,
-       lineStyle: {width: 1.6, color: '#2f5cd6'}, itemStyle: {color: '#2f5cd6'},
+       lineStyle: {width: 2, color: T.pal[0]}, itemStyle: {color: T.pal[0]},
        markLine: meta.prev_close ? {silent: true, symbol: 'none',
-         label: {formatter: '昨收 {c}', fontSize: 10},
-         lineStyle: {type: 'dashed', color: '#e34448'},
+         label: {formatter: '昨收 {c}', fontSize: 10, position: 'insideEndTop', color: T.ink2},
+         lineStyle: {type: 'dashed', color: T.ink2},          // 参考线(这里和下面三张图里的)用 ink2 不用 axis: 深色主题里 axis 对底色只有 1.5:1, 虚线几乎看不见
          data: [{yAxis: meta.prev_close}]} : undefined},
+      {name: '昨日同时刻', type: 'line', xAxisIndex: 0, yAxisIndex: 0,
+       data: ypxLine, showSymbol: false, connectNulls: true,
+       lineStyle: {width: 1.2, color: T.muted, type: 'dashed', opacity: 0.8},
+       itemStyle: {color: T.muted}},
       {name: '今日累计额(亿)', type: 'line', xAxisIndex: 1, yAxisIndex: 1,
        data: cummax(A.map(x => x.cumamt ?? null)), showSymbol: false,
-       lineStyle: {width: 1.4, color: '#eda100'}, itemStyle: {color: '#eda100'}},
+       lineStyle: {width: 1.6, color: T.pal[3]}, itemStyle: {color: T.pal[3]}},
       {name: '昨日累计额(亿)', type: 'line', xAxisIndex: 1, yAxisIndex: 1,
        data: cummax(ydLine), showSymbol: false, connectNulls: true,
-       lineStyle: {width: 1.2, color: '#898781', type: 'dashed'},
-       itemStyle: {color: '#898781'}},
+       lineStyle: {width: 1.2, color: T.muted, type: 'dashed', opacity: 0.8},
+       itemStyle: {color: T.muted}},
       {name: '分钟量(万手)', type: 'bar', xAxisIndex: 2, yAxisIndex: 2,
        data: vols, barMaxWidth: 3}],
   }, true);
-  // ── 图2: 实时情绪双图(全幅 + 开盘基准±20放大镜) ──
+  // ── 图2: 实时情绪 — 全幅(带分档线和近几日的路径) + 开盘基准±20放大镜 ──
   const scoreData = A.map(x => x.score ?? null);
   const scOpen = scoreData.find(v => v != null);
-  charts.score = charts.score || echarts.init($('chartScore'), theme());
-  charts.score.setOption({
-    ...chartOpt(), grid: {left: 40, right: 14, top: 26, bottom: 40},
-    title: {text: '实时情绪分(与收盘同口径)', left: 4, top: 2, textStyle: {fontSize: 11, color: '#898781'}},
-    tooltip: {trigger: 'axis'},
+  const prior = meta.prior || [];
+  const priorName = prior.length ? (prior.length > 1 ? `近${prior.length}日` : `前一日(${prior[0].date.slice(5)})`) : null;
+  const th = (meta.thresholds || []).slice().sort((a, b) => a - b);
+  const bandLines = th.length === 8 ? [th[1], th[2], th[5], th[6]] : [];
+  const tipScore = i => `<b>${esc((A[i] || {}).t)}</b>` +
+    tipRow(T.pal[2], sgn((A[i] || {}).score, 1), '实时情绪') + tipRow(T.pal[5], sgn((A[i] || {}).v1, 1), 'V1 对照') +
+    prior.map(p => tipRow(T.muted, sgn(p.pts[i], 1), p.date.slice(5))).join('');
+  // 图例在标题下面一行(标题靠左、图例靠右): 同一行排的话, 三个图例项 + 长标题在 300px 宽的图里会压到一起(实测)
+  const axis1 = (opt) => ({type: 'value', axisLabel: {color: T.muted}, splitLine: {lineStyle: {color: T.grid}}, ...opt});
+  const legend1 = {right: 4, top: 0, itemWidth: 16, itemHeight: 8, textStyle: {fontSize: 11, color: T.ink2}};
+  const legend2 = {...legend1, top: 17};
+  const HEAD2 = {left: 40, right: 14, top: 36, bottom: 40};            // 两行表头下面才是图
+  chart('score').setOption({
+    ...chartOpt(), grid: HEAD2,
+    title: {text: '实时情绪分(与收盘同口径)', left: 4, top: 2, textStyle: {fontSize: 11, color: T.muted}},
+    legend: {...legend2, data: ['实时情绪', 'V1对照', ...(priorName ? [priorName] : [])]},
+    tooltip: {trigger: 'axis', formatter: ps => tipScore(ps[0].dataIndex), transitionDuration: 0},
     xAxis: thsX(true),
-    yAxis: {type: 'value', min: -105, max: 105, ...axisCommon()},
-    series: [{name: '实时情绪', type: 'line', data: scoreData,
-      showSymbol: true, symbolSize: 3,   // R5: 盘后补采仅收盘点, 无符号不可见
-      lineStyle: {width: 1.8, color: '#6250d6'}, itemStyle: {color: '#6250d6'},
-      areaStyle: {opacity: 0.06},
-      markLine: {silent: true, symbol: 'none', label: {show: false},
-        lineStyle: {type: 'dashed', color: '#bbb'}, data: [{yAxis: 0}]}}],
+    yAxis: axis1({min: -105, max: 105}),
+    series: [
+      ...prior.map(p => ({name: priorName, type: 'line', data: p.pts, showSymbol: false, connectNulls: true, silent: true,
+                          lineStyle: {width: 1, color: T.muted, opacity: 0.6}, itemStyle: {color: T.muted}})),
+      {name: 'V1对照', type: 'line', data: A.map(x => x.v1 ?? null), showSymbol: false,
+       lineStyle: {width: 1.2, color: T.pal[5], type: 'dashed'}, itemStyle: {color: T.pal[5]}},
+      {name: '实时情绪', type: 'line', data: scoreData,
+        showSymbol: true, symbolSize: 3,   // R5: 盘后补采仅收盘点, 无符号不可见
+        lineStyle: {width: 2, color: T.pal[2]}, itemStyle: {color: T.pal[2], borderColor: T.surface, borderWidth: 1},
+        areaStyle: {opacity: 0.08},
+        // 分档线: 配置里 8 道阈值的中间四道(现在是 ±30 / ±60), 最外面那对写上「狂热区 / 冰点区」— 一眼看出今天在不在过热 / 冰点区里。
+        // 写在哪两道上按位置定(画出来的里面最外的那一对), 不写死「绝对值 ≥ 60」: 阈值改了(比如 ±50 / ±80)字样还落在最外那一对上
+        markLine: {silent: true, symbol: 'none',
+          label: {show: true, position: 'insideEndTop', fontSize: 10, color: T.ink2,
+                  formatter: p => (p.value === th[1] ? `≤ ${p.value} 冰点区` : p.value === th[6] ? `≥ ${p.value} 狂热区` : '')},
+          lineStyle: {type: 'dashed', color: T.ink2, width: 1},
+          data: [{yAxis: 0}, ...bandLines.map(v => ({yAxis: v}))]}}],
   }, true);
   // D1-26: 放大镜 — 以开盘情绪为基准±20窗(clip截越界段, 日内波动可见性×5)
-  charts.zoom = charts.zoom || echarts.init($('chartScoreZoom'), theme());
-  charts.zoom.setOption({
-    ...chartOpt(), grid: {left: 40, right: 14, top: 26, bottom: 40},
+  chart('zoom').setOption({
+    ...chartOpt(), grid: HEAD2,
     title: {text: scOpen != null
         ? `波动放大(开盘${scOpen >= 0 ? '+' : ''}${scOpen} ±20)` : '波动放大',
-            left: 4, top: 2, textStyle: {fontSize: 11, color: '#898781'}},
-    tooltip: {trigger: 'axis'},
+            left: 4, top: 2, textStyle: {fontSize: 11, color: T.muted}},
+    tooltip: {trigger: 'axis', formatter: ps => tipScore(ps[0].dataIndex), transitionDuration: 0},
     xAxis: thsX(true),
-    yAxis: scOpen != null
-      ? {type: 'value', min: scOpen - 20, max: scOpen + 20, ...axisCommon()}
-      : {type: 'value', ...axisCommon()},
+    yAxis: scOpen != null ? axis1({min: scOpen - 20, max: scOpen + 20}) : axis1({}),
     series: [{name: '情绪(放大)', type: 'line', data: scoreData,
       showSymbol: false, clip: true,
-      lineStyle: {width: 1.6, color: '#e34448'}, itemStyle: {color: '#e34448'},
+      lineStyle: {width: 1.6, color: T.pal[2]}, itemStyle: {color: T.pal[2]},
       markLine: scOpen != null ? {silent: true, symbol: 'none',
-        label: {formatter: '开盘', fontSize: 10},
-        lineStyle: {type: 'dashed', color: '#898781'},
+        label: {formatter: '开盘', fontSize: 10, position: 'insideEndTop', color: T.ink2},
+        lineStyle: {type: 'dashed', color: T.ink2},
         data: [{yAxis: scOpen}]} : undefined}],
   }, true);
   // ── 图3: ETF 当日累计 vs 昨日分钟对照 ──
-  charts.etf = charts.etf || echarts.init($('chartEtf'), theme());
-  const etfNow = last.etf, etfPrev = meta.prev_etf_yi;
-  const yde = (meta.yday_etf && meta.yday_etf.points) || null;
+  // 这一天采的 ETF 是改版前的那一组时(服务端看这一天的存档里记没记 etf = national, yday_etf.anchor = sampled), 昨日的线和总量也按
+  // 前一天采到的同一组给 — 提示框里写明
+  const etfNow = lastOf(A, 'etf', 5), etfPrev = meta.prev_etf_yi;
+  // 昨日那条线: 没有可比的(服务端 total_yi 是空的: 显示日采的是改版前那一组、又找不到同组的昨日)或者只有参考线没有形态 → 不画, 图例 / 提示框里也不列
+  const pts0 = (meta.yday_etf && meta.yday_etf.points) || null;
+  const yde = (pts0 && Object.keys(pts0).length) ? pts0 : null;
+  const sampled = !!(meta.yday_etf && meta.yday_etf.anchor === 'sampled');
+  const ydayEtfName = sampled ? '昨日累计(前一天采的同一组 ETF)' : '昨日累计';
   const ydeLine = A.map(x => yde ? (yde[x.t] ?? null) : null);
-  charts.etf.setOption({
-    ...chartOpt(), grid: {left: 44, right: 14, top: 26, bottom: 40},
-    title: {text: '宽基ETF累计成交(亿) vs 昨日', left: 4, top: 2, textStyle: {fontSize: 11, color: '#898781'}},
-    tooltip: {trigger: 'axis'},
+  const etfPct = (etfNow && etfPrev) ? Math.round(etfNow / etfPrev * 100) : null;
+  // 参考线要落在图里: 纵轴上限不小于昨日总量(盘中今天的累计还小, 不然那条线在图顶之上, 看不见)。
+  // 线贴着图顶的时候(今天的还没超过昨天的多少)字写到线的下面、靠左 — 那儿是空的(今天的线从左下角起步);
+  // 写在线的上面会和上一行的图例叠在一起(回看 12-02 实测)。今天的明显超过昨天了, 线在图的中段, 字照旧写在右头的上面
+  const etfLineTop = etfNow != null && etfPrev && etfNow < etfPrev * 1.12;
+  chart('etf').setOption({
+    ...chartOpt(), grid: {...HEAD2, left: 44},
+    title: {text: `宽基ETF累计成交(亿) vs 昨日${etfPct != null ? ` · 达成昨日 ${etfPct}%` : ''}`, left: 4, top: 2,
+            textStyle: {fontSize: 11, color: T.muted}},
+    legend: {...legend2, data: ['当日累计', ...(yde ? ['昨日累计'] : [])]},
+    tooltip: {trigger: 'axis', transitionDuration: 0,
+              formatter: ps => { const x = A[ps[0].dataIndex] || {}, yv = yde ? yde[x.t] : undefined;
+                return `<b>${esc(x.t)}</b>` + tipRow(T.pal[4], yi1(x.etf), '当日累计')
+                  + (yv != null ? tipRow(T.muted, yi1(yv), ydayEtfName) : ''); }},
     xAxis: thsX(true),
-    yAxis: {type: 'value', scale: true, ...axisCommon()},
+    yAxis: axis1({scale: true, max: etfPrev ? v => Math.max(v.max, etfPrev) : undefined}),
     series: [
       {name: '当日累计', type: 'line', data: cummax(A.map(x => x.etf ?? null)), showSymbol: false,
-       lineStyle: {width: 1.8, color: '#1baf7a'}, itemStyle: {color: '#1baf7a'},
+       lineStyle: {width: 2, color: T.pal[4]}, itemStyle: {color: T.pal[4]},
        areaStyle: {opacity: 0.08},
        markLine: etfPrev ? {silent: true, symbol: 'none',
-         label: {formatter: '昨日总量 {c}亿', fontSize: 10},
-         lineStyle: {type: 'dashed', color: '#e34448'},
+         label: {formatter: `${sampled ? '昨日(同一组 ETF) ' : '昨日总量 '}{c}亿`, fontSize: 10,
+                 position: etfLineTop ? 'insideStartBottom' : 'insideEndTop', color: T.ink2},
+         lineStyle: {type: 'dashed', color: T.ink2},
          data: [{yAxis: etfPrev}]} : undefined},
       {name: '昨日累计', type: 'line', data: cummax(ydeLine),
        showSymbol: false, connectNulls: true,
-       lineStyle: {width: 1.2, color: '#898781', type: 'dashed'},
-       itemStyle: {color: '#898781'}}],
+       lineStyle: {width: 1.2, color: T.muted, type: 'dashed', opacity: 0.8},
+       itemStyle: {color: T.muted}}],
   }, true);
-  // ── 状态行 ──
-  const pct = etfNow && etfPrev ? ` · ETF达成昨日 ${Math.round(etfNow / etfPrev * 100)}%` : '';
+  // ── 新加的三张小图(只有盘中采样才有数据的老存档日: 写明「这一天的存档里没有」) ──
+  const title1 = (text) => ({text, left: 4, top: 2, textStyle: {fontSize: 11, color: T.muted}});
+  const small = (id, title, opt) => chart(id).setOption({
+    ...chartOpt(), grid: {left: 44, right: 14, top: 30, bottom: 40}, title: title1(title),
+    tooltip: {trigger: 'axis', transitionDuration: 0}, xAxis: thsX(true), ...opt}, true);
+  const noData = (id, title, what) => chart(id).setOption({...chartOpt(), title: {
+    text: title, subtext: `这一天的存档里没有${what}`, left: 'center', top: 'middle',
+    textStyle: {fontSize: 12, color: T.ink2}, subtextStyle: {fontSize: 12, color: T.muted}}}, true);
+  const linePair = (n1, d1, n2, d2) => [[n1, d1, T.red], [n2, d2, T.aqua]].map(([n, d, color]) => {
+    const lone = d.some((v, j) => v != null && (j === 0 || d[j - 1] == null) && (j === d.length - 1 || d[j + 1] == null));
+    return {
+      name: n, type: 'line', data: d,
+      // 孤立的点(盘后重建的日子: 盘中字段只带到某一刻, 收盘那一点是单独补上的)要画出点来 —
+      // 线画不到那儿, 指标卡上的数(取自那个点)在图上就找不到。连着的日子不画(242 个点画成串珠不好看)。
+      // showAllSymbol: 类目太密时 ECharts 默认只在刻度位置上画点, 单独那一点多半不在刻度上 — 要全部画
+      showSymbol: lone, showAllSymbol: lone, symbolSize: 3,
+      lineStyle: {width: 2, color}, itemStyle: {color}};
+  });
+  const ztLine = A.map(x => x.zt ?? null), dtLine = A.map(x => x.dt ?? null);
+  if (ztLine.some(v => v != null) || dtLine.some(v => v != null))
+    small('pool', '涨停 / 跌停家数(分时)', {
+      legend: {...legend1, data: ['涨停', '跌停'].filter((n, i) => [ztLine, dtLine][i].some(v => v != null))},   // 图例里只列这一天有的那条
+      tooltip: {trigger: 'axis', transitionDuration: 0, formatter: ps => {
+        const x = A[ps[0].dataIndex] || {};
+        return `<b>${esc(x.t)}</b>` + tipRow(T.red, num(x.zt, 0), '涨停') + tipRow(T.aqua, num(x.dt, 0), '跌停') +
+          tipRow(T.muted, num(x.zb, 1) + '%', '炸板率') + tipRow(T.muted, num(x.lb, 0), '最高连板') + tipRow(T.muted, num(x.jl, 1) + '%', '接力率');}},
+      yAxis: axis1({min: 0}), series: linePair('涨停', ztLine, '跌停', dtLine)});
+  else noData('pool', '涨停 / 跌停家数', '涨停结构');
+  const upLine = A.map(x => x.up ?? null), downLine = A.map(x => x.down ?? null);
+  if (upLine.some(v => v != null) || downLine.some(v => v != null))
+    small('breadth', '上涨 / 下跌家数(分时)', {
+      legend: {...legend1, data: ['上涨', '下跌'].filter((n, i) => [upLine, downLine][i].some(v => v != null))},
+      tooltip: {trigger: 'axis', transitionDuration: 0, formatter: ps => {
+        const x = A[ps[0].dataIndex] || {}, all = (x.up ?? 0) + (x.down ?? 0) + (x.flat ?? 0);
+        return `<b>${esc(x.t)}</b>` + tipRow(T.red, num(x.up, 0), '上涨') + tipRow(T.aqua, num(x.down, 0), '下跌') +
+          tipRow(T.muted, num(x.flat, 0), '平盘') + tipRow(T.muted, all ? (x.up / all * 100).toFixed(1) + '%' : '--', '上涨占比');}},
+      yAxis: axis1({min: 0}), series: linePair('上涨', upLine, '下跌', downLine)});
+  else noData('breadth', '上涨 / 下跌家数', '涨跌家数(收盘值见指标卡)');
+  const lbd = lastOf(A, 'lbd', 60);
+  if (lbd && Object.keys(lbd).length) {
+    const ks = Object.keys(lbd).map(Number).sort((a, b) => a - b);
+    small('ladder', `连板梯队 · ${num(lastOf(A, 'lb', 60), 0)} 板封顶`, {
+      xAxis: {type: 'category', data: ks.map(k => `${k} 板`), axisLabel: {color: T.muted}, axisTick: {show: false},
+              axisLine: {lineStyle: {color: T.axis}}},
+      tooltip: {trigger: 'item', transitionDuration: 0, formatter: p => `<b>${p.data[1]}</b> <span style="color:${T.muted}">家 ${p.data[0]}</span>`},
+      yAxis: {type: 'value', minInterval: 1, axisLabel: {color: T.muted}, splitLine: {lineStyle: {color: T.grid}}},
+      series: [{type: 'bar', data: ks.map(k => [`${k} 板`, lbd[k]]), barMaxWidth: 24,
+                itemStyle: {color: T.red, borderRadius: [4, 4, 0, 0]},
+                label: {show: true, position: 'top', color: T.ink2, fontSize: 11}}]});
+  } else noData('ladder', '连板梯队', '连板梯队');
+
+  renderKpis(data, D);
+  renderStrips(data);
+  renderComp(data, T);
+  D0 = {A, pc, vol: volAt, D};                                  // D: 行情概览回来时要重画指标卡(上证的开高低收取自那里)
+  renderTable();
+  // ── 状态行。「几秒前」只在盘中显示: 回看 / 休市时显示的存档本来就是以前的, 写个「六万秒前」没有意义 ──
+  const age = (data.live && data.health && data.health.age_s != null) ? `(${Math.max(0, data.health.age_s)} 秒前)` : '';
+  const alive = data.health && data.health.poller_alive;
+  // 接口没给 health 这一项 = 页面已经是新的、服务还没重启(模板即时生效, server/ 下的模块要重启): 别说成「采集线程没在跑」
+  const thread = data.health ? (alive ? '运行中' : '没在跑') : '状态: 接口没给(服务还没重启)';
   $('rtSummary').innerHTML =
     `${viewDate ? '存档' : (data.live ? '● 盘中实时' : '○ 盘后/休市')} `
-    + `${esc(data.date || '--')} 更新 ${esc(data.updated_at || '--')} · 采样 ${S.length} 点`
-    + (last.close ? ` · 上证 ${last.close}` : '')
-    + (last.score != null ? ` · 情绪 <b>${last.score > 0 ? '+' : ''}${last.score}</b> [${esc(last.stage || '')}] 涨停${last.zt ?? '--'}` : '')
-    + `${esc(pct)}`;
+    + `${esc(data.date || '--')} 更新 ${esc(data.updated_at || '--')}${age} · 采样 ${S.length} 点`
+    + ` · 采集线程${thread}`;
 }
 
 async function api(url) {
   const r = await fetch(url);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.msg || ('HTTP ' + r.status));
+  if (!r.ok) { const e = new Error(j.msg || ('HTTP ' + r.status)); e.status = r.status; throw e; }   // 带上状态码: 404 = 服务端没有这个接口
   return j;
+}
+
+// 行情概览到了: 只重画用到它的地方(指标卡 — 上证的开高低收在行情库有这一天之前取自这里; 指数概览; 外围), 七张图不动
+function renderQuotes() {
+  if (D0.D) renderKpis(cur, D0.D);
+  renderStrips(cur);
 }
 
 async function loadDays() {
@@ -231,6 +600,7 @@ $('btnDay').onclick = () => {
 };
 $('btnToday').onclick = () => { viewDate = null; load();
   document.querySelectorAll('#rtDaysList [data-day]').forEach(x => x.style.fontWeight = ''); };
+$('btnTable').onclick = () => { showTable = !showTable; renderTable(); };
 $('rtEnabled').onchange = async () => {
   try {
     const r = await fetch('/admin/api/rt/settings', {method: 'POST',
@@ -244,11 +614,12 @@ $('rtEnabled').onchange = async () => {
 window.addEventListener('resize', () =>
   Object.values(charts).forEach(c => c && c.resize()));
 
-// 主题切换(theme.js只改data-theme不重载) → dispose重建, 否则暗色下轴/字不可读
+// 主题切换(theme.js只改data-theme不重载) → dispose重建, 否则暗色下轴/字不可读。
+// 重画用的是最近一次拿到的数据, 不再出网
 new MutationObserver(() => {
   Object.values(charts).forEach(c => c && c.dispose());
-  charts.main = charts.score = charts.etf = charts.zoom = null;   // D1-26r: zoom同置空
-  load();
+  for (const k of Object.keys(charts)) charts[k] = null;   // (D1-26r: zoom 那张也要置空 — 这里一张不落)
+  if (cur) render(cur);
 }).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
 
 loadDays();
@@ -256,22 +627,61 @@ loadDays();
 // 返回的 live 态重排下一轮(回看模式固定30s)
 let timer = null, lastLive = false;
 const schedule = (ms) => { clearTimeout(timer); timer = setTimeout(load, ms); };
+let loadSeq = 0;                                   // 刷新的序号: 两次刷新撞在一起(点了某一天又马上点别的)时只认后发的那一次
+async function loadQuotes() {                      // 指数概览 / 外围: 单独一个请求, 慢了不挡分时和情绪那一路
+  if (quotesBusy) return;
+  quotesBusy = true;
+  try { curQuotes = await api('/admin/api/rt/quotes'); quotesErr = null; }
+  catch (e) { curQuotes = null; quotesErr = e; }
+  finally { quotesBusy = false; }
+  if (cur && !viewDate) renderQuotes();           // 回看某一天的时候回来的(是进去之前发出的那一个): 不画, 那一天不用实时行情
+}
 async function load() {
+  const my = ++loadSeq;
+  const stale = () => my !== loadSeq;             // 等接口的这会儿又刷新过了: 这一份是过时的, 回来也不画
+  // 横幅和角标先改成「要去哪儿」, 不等接口: 回看某一天 / 没有存档的那一天, 横幅都不留上一句(「非采集时段 — 显示最近交易日 …」)
+  if (viewDate) {
+    // 不写「回看 … 的存档」: 这一天可能根本没有存档(下面留的原因是「… 无存档」), 两句话打架
+    $('bannerReplay').style.display = '';
+    $('bannerReplay').textContent = `回看 ${viewDate} — 不是实时行情`;
+    $('rtState').textContent = `回看 ${viewDate}`;
+  } else if (shownReplay) {
+    // 从回看回到当日: 回看的那一句先藏起来。休市时「非采集时段」那一句不动 — 页面每 30 秒刷新一回, 先藏再显示会闪
+    $('bannerReplay').style.display = 'none';
+  }
+  shownReplay = !!viewDate;
   try {
     const data = viewDate ? await api('/admin/api/rt/day?date=' + viewDate)
                           : await api('/admin/api/rt/latest');
-    $('bannerReplay').style.display = viewDate ? '' : 'none';
+    if (stale()) return;
     if (!viewDate && data.enabled != null) $('rtEnabled').checked = !!data.enabled;
     render(data);
     lastLive = !!data.live;
-    // D1-27: 状态角标 — 盘中实时/已就绪(显示日)/回看; 不再常驻"加载中"
-    $('rtState').textContent = viewDate ? `回看 ${viewDate}`
-      : (data.live ? '● 盘中实时' : (data.fallback ? `已就绪 · 显示 ${data.date}`
-        : '已就绪'));
-    if (!viewDate && data.fallback)
-      $('bannerReplay').style.display = '',
-      $('bannerReplay').textContent = `非采集时段 — 显示最近交易日 ${data.date} 存档(采集开关保持)`;
-  } catch (e) { $('rtSummary').textContent = e.message; }
+    // D1-27: 状态角标 — 盘中实时/已就绪/回看; 不再常驻"加载中"。休市时的显示日下面一行(采样、更新时刻)和非采集时段的横幅里都写着, 这里不重复
+    $('rtState').textContent = viewDate ? `回看 ${viewDate}` : (data.live ? '● 盘中实时' : '已就绪');
+    if (!viewDate) {                                 // 不回看的时候横幅只有一句(非采集时段), 别的时候都藏着 —
+      const b = $('bannerReplay');                   // 休市转盘中之后那一句不能留一整天(以前只在 fallback 时改它, 不 fallback 时不动)
+      if (data.fallback) {
+        b.style.display = '';
+        b.textContent = `非采集时段 — 显示最近交易日 ${data.date} 存档(采集开关保持)`;
+      } else b.style.display = 'none';
+    }
+    if (!viewDate) loadQuotes();
+  } catch (e) {
+    if (stale()) return;                           // 过时的失败(那一个「没有存档」)更不能把现在的图清掉
+    // 这一天没有存档(或接口出错): 图清空、指标卡清掉, 留一句原因 — 别让上一次的图留在这儿冒充这一天的。
+    // 清图这一步自己也出了岔子(图库没加载好之类)也不能让刷新停在这儿: 原因照样写、下一次刷新照样排
+    $('rtState').textContent = viewDate ? `回看 ${viewDate}` : '';
+    curQuotes = null;
+    if (!viewDate) $('bannerReplay').style.display = 'none';   // 「非采集时段 — 显示最近交易日的存档」说的是上一份数据: 图清空之后它也藏起来
+    try { render({date: viewDate, samples: [], meta: {}, comps: null, health: {}}, true); }   // 占位数据不留在 cur 里(见 render)
+    catch (e2) { try { Object.values(charts).forEach(c => c && c.clear()); } catch (e3) { /* 清也清不动: 没有别的办法 */ } }
+    $('rtKpis').innerHTML = '';
+    $('rtComp').innerHTML = '';
+    $('rtIdxWrap').style.display = 'none';
+    $('rtGlobalWrap').style.display = 'none';
+    $('rtSummary').textContent = e.message;
+  }
   schedule(document.hidden ? 60000 : (!viewDate && lastLive ? 10000 : 30000));
 }
 load();

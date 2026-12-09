@@ -190,6 +190,7 @@ def _pool_snapshot(conn) -> dict:
                 dn = df[df["limit"] == "D"]
                 z = df[df["limit"] == "Z"]
                 lb = pd.to_numeric(u.get("limit_times"), errors="coerce")
+                lb = lb.dropna()
                 lb2 = int((lb >= 2).sum()) if len(lb) else 0
                 zt, zb = len(u), len(z)
                 prev = conn.execute(
@@ -197,8 +198,10 @@ def _pool_snapshot(conn) -> dict:
                     "ORDER BY date DESC LIMIT 1", (time.strftime("%Y-%m-%d"),)).fetchone()
                 return {"zt_count": zt, "dt_count": len(dn),
                         "zb_rate": round(zb / (zt + zb) * 100, 1) if (zt + zb) else 0.0,
-                        "lb_max": int(lb.max()) if lb.notna().any() else 0,
-                        "jl_rate": round(lb2 / prev[0] * 100, 1) if prev and prev[0] else None}
+                        "lb_max": int(lb.max()) if len(lb) else 0,
+                        "jl_rate": round(lb2 / prev[0] * 100, 1) if prev and prev[0] else None,
+                        # 连板梯队 {"几板": 家数}(实时行情页画「1板 2板 …」用); 东财降级源没有逐股的连板数, 那一路不给
+                        "lb_dist": {str(k): int(n) for k, n in lb.astype(int).value_counts().sort_index().items()}}
     except Exception as e:                                  # noqa: BLE001
         print(f"[rt] tushare涨停结构失败: {e}")
     try:

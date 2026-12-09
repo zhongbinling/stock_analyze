@@ -3,7 +3,6 @@
 import json
 import shutil
 import sqlite3
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +36,10 @@ def rt_env(tmp_path, monkeypatch):
     db = tmp_path / "realtime.db"
     monkeypatch.setattr(rt, "RT_DB", db)
     monkeypatch.setattr(rt, "_state", {"date": None, "samples": [], "updated_at": None})
+    # 昨日曲线要拉腾讯分钟线(还要问 tushare 要官方额): 这几条用例不测它 — 原先 latest() / day() 每调一次就真的出网,
+    # 2026-12-06 护栏把 curl 子进程也拦了之后才露出来
+    monkeypatch.setattr(rt, "_yday_curve", lambda display_date: None)
+    monkeypatch.setattr(rt, "_yday_etf_curve", lambda display_date: None)
     return {"rt": rt, "db": db, "monkeypatch": monkeypatch}
 
 
@@ -53,6 +56,10 @@ def _mock_sources(env, snap_date, score=-20.5, etf=123.4):
     env["monkeypatch"].setitem(sys.modules, "rt_score", fake_rs)
     env["monkeypatch"].setitem(sys.modules, "db", fake_db)
     env["monkeypatch"].setattr(rt, "_fetch_etf_amount_yi", lambda: etf)
+    env["monkeypatch"].setattr(rt, "_fetch_breadth", lambda now=None: None)     # 2026-12-05 起每次采样多问一路涨跌家数: 替身也跟上
+    # 首样本晚于 09:35 → tick() 判成「开盘前缀缺了」去拉分钟线自愈: 这几条用例测的是采样落库, 自愈有自己的用例
+    # (原先这里没有替身, 每跑一次就真的去连腾讯的分钟线; 2026-12-06 护栏把 curl 子进程也拦了之后才露出来)
+    env["monkeypatch"].setattr(rt, "_heal_gaps", lambda now=None, snap=None: 0)
 
 
 def test_tick_samples_and_persists(rt_env):
@@ -140,17 +147,9 @@ def test_realtime_page_renders(server_app):
     assert "lastLive ? 10000 : 30000" in body and "60000" in body
 
 
-def test_realtime_html_js_syntax():
-    import re
-    import shutil as _sh
-    if not _sh.which("node"):
-        pytest.skip("node 不可用")
+def test_realtime_html_js_syntax(js_syntax):
     html = (REPO / "server" / "templates" / "admin" / "realtime.html").read_text(encoding="utf-8")
-    m = re.search(r"<script>([\s\S]*?)</script>", html)
-    assert m, "缺 script 块"
-    r = subprocess.run([_sh.which("node"), "-e", "new Function(process.argv[1])", m.group(1)],
-                       capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, f"JS 语法错误: {r.stderr[:400]}"
+    js_syntax.check_html(html)                      # 语法门禁用 conftest 共享的 js_syntax(走临时文件: 页面脚本三十多 K, 当参数传超过 Windows 命令行上限)
 
 
 def test_realtime_registered_in_backup():

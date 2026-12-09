@@ -11,6 +11,7 @@
 """
 import argparse
 import json
+import locale
 import re
 import subprocess
 import sys
@@ -86,17 +87,33 @@ def parse_em_trends(j: dict) -> dict:
 
 def parse_em_breadth(j: dict) -> dict:
     """D1-17 R1 实测选型: 涨跌家数走 ulist.np(沪深两指数单call合计, f104涨/f105跌/f106平);
-    stock/get 的 f104-106 对指数返回'-'/'0.0'不可用"""
+    stock/get 的 f104-106 对指数返回'-'/'0.0'不可用。
+    清单(diff)有时是数组、有时是对象(下标当键): 两种都认。**缺一项整份不要**: 不是字典的行、上涨 / 下跌 / 平盘
+    哪一项不是数('-' 之类)→ 回 {}(2026-12-07: 以前把 '-' 当成 0 加进去, 缺了深市那一行的上涨家数, 沪市一家的数
+    就成了「全市场」; 更早的版本在这里抛 AttributeError, 采样跟着整次失败)"""
     try:
         diff = j["data"]["diff"]
     except (KeyError, TypeError):
         return {}
-    up = sum(int(d.get("f104") or 0) for d in diff)
-    down = sum(int(d.get("f105") or 0) for d in diff)
-    flat = sum(int(d.get("f106") or 0) for d in diff)
+    rows = list(diff.values()) if isinstance(diff, dict) else diff if isinstance(diff, list) else None
+    if not rows:
+        return {}
+    counts = []
+    for d in rows:
+        if not isinstance(d, dict):
+            return {}
+        try:
+            counts.append([int(float(d[k])) for k in ("f104", "f105", "f106")])
+        except (KeyError, TypeError, ValueError):
+            return {}                       # 这一行缺了哪一项: 整份不算
+    up, down, flat = (sum(c[i] for c in counts) for i in range(3))
     if up <= 0 or down <= 0:      # 两侧缺任一=无效(stock/get伪报文 f104=0/f106=100)
         return {}
-    return {"up": up, "down": down, "flat": flat, "markets": [d.get("f12") for d in diff]}
+    # 两个市场的那一行都得在(2026-12-10 实测: 请求里有一个代码东财不认, 照样回 200、只给另一行):
+    # 一个市场的上涨 / 下跌家数不能当成全市场的(沪市一家: 519 / 1798; 两市: 1009 / 4186)
+    if len(rows) != 2 or rows[0].get("f12") == rows[1].get("f12"):
+        return {}
+    return {"up": up, "down": down, "flat": flat, "markets": [d.get("f12") for d in rows]}
 
 
 def parse_qt_multi(text: str) -> dict:
@@ -112,6 +129,18 @@ def parse_qt_multi(text: str) -> dict:
 
 # ---------------------------------------------------------------- HTTP(curl直连, 同em_api)
 
+def _decode(raw: bytes) -> str:
+    """curl 的输出先按 UTF-8 解(接口的 JSON 多是 UTF-8, 中文字段有时不转义), 解不开按本地编码解(腾讯 / 新浪的行情报文是 GBK),
+    再解不开的字节换成 U+FFFD — 永远不抛异常。
+    以前 subprocess.run(text=True) 按本地编码严格解: 遇到解不开的字节, 读线程抛 UnicodeDecodeError、stdout 成 None,
+    _curl 自己在 rsplit 上抛 AttributeError —— 实时采集的采样 / 盘后重建 / 历史回补都走这里, 东财带中文名的应答一来就整次失败
+    (2026-12-06 实测)"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
+
+
 def _curl(url: str, timeout: int = 8, referer: str = "") -> tuple[int, str]:
     cmd = ["curl", "-sS", "-m", str(timeout), "-A", UA,
            "-H", "Accept: */*", "-w", "\n%{http_code}"]
@@ -119,10 +148,10 @@ def _curl(url: str, timeout: int = 8, referer: str = "") -> tuple[int, str]:
         cmd += ["-H", f"Referer: {referer}"]
     cmd.append(url)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
     except subprocess.TimeoutExpired:
         return 0, ""
-    body = r.stdout.rsplit("\n", 1)
+    body = _decode(r.stdout or b"").rsplit("\n", 1)
     code = int(body[1]) if len(body) == 2 and body[1].isdigit() else 0
     return code, body[0] if body else ""
 
@@ -173,8 +202,9 @@ def run(n_qt=30, n_em=5, n_sn=10):
                       "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
                       "?secid=1.000001&ndays=1&fields1=f1,f2,f3&fields2=f51,f52,f53",
                       lambda b: parse_em_trends(json.loads(b) if b.startswith("{") else {}), 3, 1.0))
-    # ETF实时(8只国家队单-call)
-    etfs = "sz159901,sz159915,sz159919,sz159949,sh510050,sh510300,sh510500,sh512100"
+    # ETF实时(国家队口径 8 只单-call; 清单同 core/fetch_etf.ETF_INDEXES, 和实时页采样的是同一组)
+    from fetch_etf import ETF_INDEXES
+    etfs = ",".join(sorted(f"{c[-2:].lower()}{c[:6]}" for c in ETF_INDEXES))
     out.append(_probe("腾讯qt·ETF×8单call", f"https://qt.gtimg.cn/q={etfs}",
                       parse_qt_multi, 3, 1.0))
     # 涨跌家数(R1实测: ulist.np 沪深合计; stock/get 的f104-106不可用)
