@@ -285,7 +285,7 @@ def _heal_gaps(now: datetime = None, snap: dict = None) -> int:
                 for m in blk:
                     if m["t"] in em:
                         m["etf"] = em[m["t"]]
-        added = 0
+        added = filled = 0
         with _lock:
             if _state["date"] != today or not _state["samples"]:
                 return 0
@@ -295,11 +295,12 @@ def _heal_gaps(now: datetime = None, snap: dict = None) -> int:
                 if blk:
                     out.extend(blk)
                     added += len(blk)
+                    filled += 1
                 out.append(x)
             _state["samples"] = out
             _state["updated_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
             _persist_locked()
-            print(f"[rt] 盘中断块自愈: 补{added}点({len(blocks)}块)")
+            print(f"[rt] 盘中断块自愈: 补{added}点({filled}块)")
         _gap_cooldown["until"] = None
         return added
     except Exception as e:                      # noqa: BLE001
@@ -312,7 +313,9 @@ def _heal_gaps(now: datetime = None, snap: dict = None) -> int:
 # 2026-12-05 起多带的键(老存档没有, 页面按缺省处理): dt 跌停家数 / zb 炸板率 / lb 最高连板 / lbd 连板梯队 {几板: 家数} /
 # hi lo 上证日内最高最低 / amt2 深市累计成交额(亿) / up down flat 涨跌家数 / c 情绪分的分量
 NEW_KEYS = ("dt", "zb", "lb", "lbd", "hi", "lo", "amt2", "up", "down", "flat", "c")
-_CARRY_KEYS = ("zt", "jl", "etf") + NEW_KEYS     # 只有盘中采样才采得到、分钟线源里没有的: 重建时按分钟带过去
+# 只有盘中采样才采得到、分钟线源里没有的: 重建时按分钟带过去。分量(c)不在这里 — 一天只留一份, 放在它自己的那个分钟上(见 _carry_components);
+# 以前也按分钟带, 每个分钟都多一份旧的(一天约 50 KB), 读的只有最后那一份
+_CARRY_KEYS = ("zt", "jl", "etf") + tuple(k for k in NEW_KEYS if k != "c")
 _V2_KEYS = ("zt_count", "dt_count", "zb_rate", "lb_max", "jl_rate", "rsi", "chg", "gap", "kr", "bias20", "bias60",
             "vol_total", "vr", "close", "amp")  # 配置读不了的时候: 这 15 个分量的权重记 0(分量照记, 「今日合成」这次算不了)
 
@@ -586,6 +589,8 @@ def backfill_today(now: datetime = None) -> str | None:
                       else tuple(k for k in _CARRY_KEYS if k != "etf"))
         samples[-1].update({k: v for k, v in final.items()
                             if v is not None and samples[-1].get(k) is None})
+        if not samples[-1].get("c"):              # 收盘点上现算的分量没算出来: 旧档里那一份留在它自己的那个分钟上(见 _carry_components)
+            _carry_components(samples, existing)
     else:
         samples = [final]
     with _lock:
@@ -627,6 +632,7 @@ def _forget_archives(days: bool = False) -> None:
     if days:
         _yday_curve_cache.clear()
         _yday_etf_curve_cache.clear()
+        _prev_amt2_cache.clear()
 
 
 _IDX_LIST = (("sh000001", "1.000001", "上证指数"), ("sz399001", "0.399001", "深证成指"), ("sz399006", "0.399006", "创业板指"),
@@ -646,8 +652,8 @@ _MARKET_YI = (300.0, 40000.0)     # 一个市场(沪市 / 深市)一天的成交
 
 def _market_yi(v) -> float | None:
     """整个市场那两个指数(上证 / 深证综指)在指数库里的成交额(元)→ 亿; 不在合理范围里的(空的、小一千倍的)→ None。
-    生产库里上证这一列两种都有(2026-12-10 实测: 2026-01 ~ 11-27 是「千元」的量级, 11-30 起是空的; 深证综指的正常) —
-    当成元来用会把昨日曲线整条压成几个亿"""
+    生产库里这两列都出过问题(2026-12-10 实测: 上证 2026-01 ~ 11-27 是「千元」的量级、11-30 起是空的, 那天深证综指是正常的;
+    12-11 再看反过来: 上证整列都是对的, 深证综指整列是空的) — 当成元来用会把昨日曲线整条压成几个亿"""
     yi = _yi(v)
     return yi if yi is not None and _MARKET_YI[0] <= yi <= _MARKET_YI[1] else None
 
@@ -693,8 +699,8 @@ def _meta(display_date: str = None, etf: bool = True) -> dict:
     - 昨收 / 昨日 ETF 合计取**显示日之前**的最近交易日(D1-23 修复: 显示 10-29 时原取到 10-29 收盘(=今收)致参考线错位);
       2026-12-05 起再给前一交易日沪市 / 深市的成交额(prev_amt / prev_amt2, 两市成交额「较昨日同时刻」的基准);
       昨日 ETF 合计只算国家队口径那 8 只(_etf_list); etf=False 时不查它(调用方随后就拿曲线的总量, 不必白查一遍);
-    - 显示日那一天的: 开高低收 / 涨跌幅(day, 更新链跑完才有)、收盘的涨停结构与涨跌家数(mood, 回看老存档日用它)、
-      库里有的那几个指数的收盘(idxs, 回看时的「指数概览」);
+    - 显示日那一天的: 开高低收 / 涨跌幅(day, 更新链跑完才有)、收盘的涨停结构与涨跌家数(mood, 回看老存档日用它;
+      涨跌家数里的平盘家数取自个股日线库, flat_count, 见 _closing_flat)、库里有的那几个指数的收盘(idxs, 回看时的「指数概览」);
     - 情绪分分档线与档位名(thresholds / labels, 取自 config.yaml)。
     行情库里缺哪张表、哪一行, 对应的部分就不给(回 None / 空), 不连累别的。"""
     try:
@@ -747,6 +753,11 @@ def _meta_day(con, display_date: str, prev_date, pri: str, sec: str) -> dict:
                 (display_date,))
     if mood:
         out["mood"] = dict(zip(("zt_count", "dt_count", "zb_rate", "lb_max", "jl_rate", "up_count", "down_count"), mood[0]))
+        if out["mood"]["up_count"] is not None and out["mood"]["down_count"] is not None:
+            # mood_raw 没有平盘这一列(见 _closing_flat): 「上涨占比」的分母里要有它。平盘是给上涨 / 下跌配分母的, 那两个缺一个就不给
+            flat = _closing_flat(display_date, out["mood"]["up_count"], out["mood"]["down_count"])
+            if flat is not None:
+                out["mood"]["flat_count"] = flat
     closes = {r[0]: r[1:] for r in rows("SELECT code, close, pct_chg, amount FROM index_daily WHERE date=?", (display_date,))}
     out["idxs"] = [{"code": qt, "name": name, "close": closes[db][0], "pct": closes[db][1],
                     "amt": (_market_yi if db in (pri, sec) else _yi)(closes[db][2])}   # 整个市场的那两个要看量级, 别的指数(科创50 一天几百亿)不看
@@ -781,7 +792,7 @@ _stamp = {}                                  # 上次看到的行情库文件(�
 
 def _forget_quotes_db() -> None:
     """行情库(sentiment.db)被写过(更新链写完、恢复备份、管理台改了规则): 读它的那几张缓存作废 —
-    收盘分量、昨日两条曲线(末值要拉齐到库里的官方合计)。看的是文件的大小和修改时刻: 它是滚动日志模式, 每次写入都动主文件;
+    收盘分量、昨日两条曲线(末值要拉齐到库里的官方合计)、深市基准(前一交易日是哪一天由这个库里的交易日历定)。看的是文件的大小和修改时刻: 它是滚动日志模式, 每次写入都动主文件;
     读不到也算变了。以前这几张只认实时库的写入: 周一早上库里还没有上周五的官方合计, 昨日 ETF 按采到的数锚定、一整天不变。
     (写方握着连接连着写的时候, NTFS 要等它放开连接才更新文件的修改时刻 — 作废可能晚到一步, 下一次请求再补上)"""
     try:
@@ -795,9 +806,69 @@ def _forget_quotes_db() -> None:
         _comps_cache.clear()
         _yday_curve_cache.clear()
         _yday_etf_curve_cache.clear()
+        _prev_amt2_cache.clear()       # 深市基准跟着「前一交易日是哪一天」走, 那是交易日历(在这个库里)说了算
 
 
 _comps_cache = {}                            # 日期 → [分量 | None, 库里的分数]
+
+_flat_cache = {"sig": None, "days": {}}      # 个股日线库文件(路径, 大小, 修改时刻) → {日期: 那一天的涨跌家数(两组)}, 见 _closing_flat
+_RAW_READ_TIMEOUT = 1.0                      # 秒: 读个股日线库最多等写方这么久(它是滚动日志模式, 更新链写的时候读连接进不来)
+_BJ = "%.BJ"                                 # 北交所的代码后缀(tushare 口径)
+
+
+def _count_breadth(trade_date: str):
+    """个股日线库(core/data/raw_daily.db, core/raw_daily.py 维护)里某一天的涨跌家数, 一次查两组(按交易日有索引) →
+    (全部行的 上涨, 下跌, 平盘, 不含北交所的 上涨, 下跌, 平盘, pct_chg 有数的行数); 某一项相应行数是 0 的时候是 NULL, 这一天一行都没有时全空。
+    没有这个库 / 被写着读不到(最多等 _RAW_READ_TIMEOUT)→ None"""
+    try:
+        con = sqlite3.connect(f"file:{(CORE / 'data' / 'raw_daily.db').as_posix()}?mode=ro", uri=True, timeout=_RAW_READ_TIMEOUT)
+        try:
+            nb = f"ts_code NOT LIKE '{_BJ}'"
+            return con.execute("SELECT SUM(pct_chg > 0), SUM(pct_chg < 0), SUM(pct_chg = 0), "
+                               f"SUM(pct_chg > 0 AND {nb}), SUM(pct_chg < 0 AND {nb}), SUM(pct_chg = 0 AND {nb}), COUNT(pct_chg) "
+                               "FROM daily WHERE trade_date=?", (trade_date,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def _flat_of(got, up: int, down: int) -> int | None:
+    """按行情库 mood_raw 那一天的上涨 / 下跌家数(up / down), 从两组里挑同一范围的平盘家数。
+    mood_raw 的范围逐日不同: 它是更新链拿 tushare 的 daily 数的, 那次返回里有没有北交所的行不一定
+    (2026-10-30 ~ 12-10 的 30 个交易日只读核对: 14 天等于个股日线库的全部行, 14 天等于不含北交所的, 2 天差一只 —— 有一只后来改过)。
+    哪一组的上涨 / 下跌离 mood_raw 的数最近就用哪一组(差一只的那种也归对); 离得一样远用全部行的。
+    个股日线库里没有这一天(一行都没有)→ None"""
+    if not got or not got[6]:
+        return None
+    whole, nb = (got[0] or 0, got[1] or 0), (got[3] or 0, got[4] or 0)
+    near_nb = abs(nb[0] - up) + abs(nb[1] - down) < abs(whole[0] - up) + abs(whole[1] - down)
+    return int((got[5] if near_nb else got[2]) or 0)        # 那一天没有平盘的行时 SUM 是 NULL
+
+
+def _closing_flat(date_iso: str, up: int, down: int) -> int | None:
+    """某一天收盘的平盘家数(范围和 mood_raw 那一天的上涨 / 下跌一致, 见 _flat_of)。行情库的 mood_raw 只记上涨 / 下跌 ——
+    是按 pct_chg > 0 / < 0 数的, 平盘两边都不算, 表里也没有平盘这一列(core/fetch_daily.py)。页面上「上涨占比」的分母里要有平盘
+    (2026-12-10 的生产库: 4671 / 786 / 123, 不算平盘是 85.6%, 算上是 83.7%; 平盘多的日子差到 2 个多点), 所以从个股日线库里数
+    (更新链收盘后写进去, 当天的要等它跑完才有)。
+    查过的按日记在进程里(查不到的也记), 个股日线库文件变了(大小 / 修改时刻)才从头再查; 读不到(被写着)的不记。
+    没有这个库、没有这一天、读不到 → None(页面上退回采样里的平盘)"""
+    if not date_iso:
+        return None
+    path = CORE / "data" / "raw_daily.db"
+    try:
+        sig = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+    except OSError:
+        sig = (str(path), None)                 # 没有这个库(新装机 / 用例的临时目录)
+    if sig != _flat_cache["sig"]:
+        _flat_cache.update(sig=sig, days={})
+    days = _flat_cache["days"]                  # 记住这一张: 查的这一会儿别的线程见文件变了、换了一张新的, 结果写进旧的这张(等于没写), 不污染新的
+    if date_iso not in days:
+        got = _count_breadth(date_iso.replace("-", ""))
+        if got is None:                        # 被写着读不到: 不记(记下来就成了「这一天没有」), 下一次请求再试
+            return None
+        days[date_iso] = got
+    return _flat_of(days[date_iso], up, down)
 
 
 def _read_closing(display_date: str) -> tuple:
@@ -944,10 +1015,15 @@ def _attach_meta(state: dict) -> dict:
         # (存档里采到的累计额, 库里有官方额的话已经拉齐过; 口径一样, 都是沪市合计)。
         # 不这么做的话「两市成交额」那张卡只能退回只比上证的。昨日曲线的日子要和库里最近的那一行是同一天(两个基准才配得上)
         meta["prev_amt"] = yd["total_yi"]
+    if yd.get("date") and meta.get("prev_date") in (None, yd.get("date")):
+        # 深市的基准同理(2026-12-10 晚起生产库里深证综指这一整列是空的): 前一天是新代码采的、走完了 → 用它采到的全天数
+        prev2 = _prev_amt2(date, yd["date"])
+        if prev2 is not None and not _within(meta.get("prev_amt2"), prev2):
+            meta["prev_amt2"] = prev2
     meta["yday_etf"] = _yday_etf_curve(date)
     if meta["yday_etf"]:
         meta["prev_etf_yi"], meta["prev_etf_date"] = meta["yday_etf"]["total_yi"], meta["yday_etf"]["date"]
-    own = _sampled_index_total(state.get("samples"))
+    own = _sampled_total(state.get("samples"), "cumamt")
     if own is not None:
         # 显示日自己的上证成交额(回看的指数概览里那一格): 库里是空的、或者和这一天采到的对不上(量级不对的那种, 见 _market_yi)→
         # 用采到的。不补的话这一格在回看时一直没有成交额(库里那一列对所有存档日都不可靠)
@@ -956,18 +1032,42 @@ def _attach_meta(state: dict) -> dict:
         for x in meta.get("idxs") or []:
             if x["code"] == "sh000001" and not _within(x.get("amt"), own):
                 x["amt"] = own
+    own2 = _sampled_total(state.get("samples"), "amt2")
+    if own2 is not None:
+        for x in meta.get("idxs") or []:
+            if x["code"] == "sz399106" and not _within(x.get("amt"), own2):   # 深证综指 = 深市合计, 和采样里的 amt2 同口径
+                x["amt"] = own2
     return state
 
 
-def _sampled_index_total(samples: list) -> float | None:
-    """某一天的存档里采到的全天上证成交额(亿): 走完了的一天、最后一个分钟槽里带着累计额的采样点的那个值
-    (接口给的累计额, 收盘后就是全天)。这一天没走完(盘中)、一个都没有 → None"""
+def _sampled_total(samples: list, key: str) -> float | None:
+    """某一天的存档里采到的全天成交额(亿; key = "cumamt" 上证 / "amt2" 深市): 走完了的一天, 并且最后一个带着这个数的采样点不早于
+    _DAY_TOTAL_FROM(那一天的采样到了收盘、这个数却只采到半路 — 这一路接口下午起没回 — 也是半路的数), 取它的值
+    (接口给的累计额, 收盘后就是全天); 不在一个市场一天的合理范围里(见 _market_yi)的当没有。不合要求、一个都没有 → None"""
     samples = samples or []
     if not _day_complete(samples):
         return None
-    v = next((x["cumamt"] for x in reversed(samples)
-              if x.get("cumamt") and _slot(str(x.get("t") or "")) is not None), None)
-    return round(v, 1) if v else None
+    last = next((x for x in reversed(samples)
+                 if x.get(key) and _slot(str(x.get("t") or "")) is not None), None)
+    if not last or str(last["t"])[:5] < _DAY_TOTAL_FROM:
+        return None
+    v = round(last[key], 1)
+    return v if _MARKET_YI[0] <= v <= _MARKET_YI[1] else None
+
+
+def _prev_amt2(display_date: str, prev: str) -> float | None:
+    """前一交易日的存档里采到的全天深市成交额(亿; 采样点里的 amt2)。按显示日缓存, 和昨日曲线的两张缓存一起作废、一样算代数。
+    前一天没有存档 / 没走完 / 没有采到收盘的深市数 → None: 改版前采的存档里没有这一项; 采样点里一个深市的数都没有的(历史回补重建出来的
+    半日档也就没有)。盘后重建(backfill_today)的分钟档算数 — 它的收盘那一点上带着快照里的深市全天数(2026-12-10 生产库里那一份就是)"""
+    if not display_date or not prev:
+        return None
+    if display_date in _prev_amt2_cache:
+        return _prev_amt2_cache[display_date]
+    gen = _cache_gen[0]
+    v = _sampled_total(_day_samples(prev) or [], "amt2")
+    if gen == _cache_gen[0]:
+        _prev_amt2_cache[display_date] = v
+    return v
 
 
 def latest() -> dict:
@@ -1122,7 +1222,7 @@ def _day_complete(samples: list) -> bool:
 def _carry_fields(new_samples: list, old_samples: list,
                   keys=_CARRY_KEYS) -> None:
     """重建(盘后补采 / 历史回补)时把旧 tick 样本里只有盘中才采得到的字段按时间前值填充到新分钟样本 —
-    涨停 / 接力 / ETF, 加上 2026-12-05 起的跌停 / 炸板 / 连板 / 连板梯队 / 日内高低 / 深市成交额 / 涨跌家数 / 分量。
+    涨停 / 接力 / ETF, 加上 2026-12-05 起的跌停 / 炸板 / 连板 / 连板梯队 / 日内高低 / 深市成交额 / 涨跌家数(分量不带: 一天只留一份)。
     仅填到旧档末样本分钟为止(超出无据, 留 None 不造平尾)。旧档里没有的键不往新样本里加(改版前的存档只有老字段)。
     旧档时刻带秒(tick)与新分钟样本(HH:MM)统一截断到分钟后比较。"""
     olds = [s for s in (old_samples or [])
@@ -1142,6 +1242,47 @@ def _carry_fields(new_samples: list, old_samples: list,
         for k in keys:
             if s.get(k) is None and last[k] is not None:
                 s[k] = last[k]
+
+
+def _point_at(new_samples: list, t: str):
+    """重建出来的样本(按时间排)里, 旧档某个采样点所在的那个分钟上的那个点。那个采样不在分钟槽里(午休 / 收盘后那一档, 重建出来的
+    样本里没有这一分钟)→ 它前面最近的那一分钟上的; 比哪个都早(盘前 09:15 ~ 09:29 的采样)→ None"""
+    at = str(t)[:5]
+    last = None
+    for s in new_samples:
+        if s["t"][:5] > at:
+            break
+        last = s
+    return last
+
+
+def _carry_components(new_samples: list, old_samples: list) -> None:
+    """重建时旧档里那一份分量(c; 一天一份, 在最后一个带着它的采样点上)放到重建出来的同一个分钟的那个点上(见 _point_at) —
+    不带到别的分钟上(分量是那一刻的数; 以前按分钟带, 每个分钟多一份旧的), 也不挪到收盘那一点上(那不是收盘那一刻的分量),
+    更不能丢: 收盘后更新链还没跑到的时候, 分量面板靠的是它。
+    那个点上已经有分量的不动(盘后重建: 收盘点那一份是现算的, 比旧档里的新)。旧档里没有分量 → 什么也不做"""
+    old = next((s for s in reversed(old_samples or []) if isinstance(s, dict) and isinstance(s.get("c"), dict) and s["c"]), None)
+    if not old:
+        return
+    s = _point_at(new_samples, old["t"])
+    if s is not None and not s.get("c"):
+        s["c"] = old["c"]
+
+
+def _carry_closing_score(new_samples: list, old_samples: list) -> None:
+    """历史回补专用: 旧档最后一个带分数的采样点上的分数 / V1 / 档位, 留在重建出来的同一个分钟的那个点上(那个点自己没算出分数的时候)。
+    逐分钟情绪算不出来(rt_series 抛了异常, 或者一点都没算出)的时候, 重建出来的样本一个分数都没有 — 以前库里那一行就丢了收盘分数
+    (盘后重建是拿现算的收盘值补在末点上的; 历史回补没有现算的, 只有旧档里那一个), 换内存之后默认视图上「实时情绪」那张卡也跟着变成「--」。
+    那个点已经有分数的不动(算出来的比旧档里那一刻的准)。旧档里没有带分数的采样点 → 什么也不做"""
+    old = next((s for s in reversed(old_samples or []) if isinstance(s, dict) and s.get("score") is not None), None)
+    if not old:
+        return
+    s = _point_at(new_samples, old["t"])
+    if s is None:
+        return
+    for k in ("score", "v1", "stage"):
+        if s.get(k) is None and old.get(k) is not None:
+            s[k] = old[k]
 
 
 def _day_payload(date_iso: str) -> dict | None:
@@ -1206,6 +1347,7 @@ def backfill_hist(now: datetime = None) -> dict:
             continue                     # 健康全日档不动
         samples = [_blank(t, close=c, cumvol=v, cumamt=a) for t, c, v, a in pts]
         _carry_fields(samples, old_samples)
+        _carry_components(samples, old_samples)
         try:                                   # 逐分钟情绪(框架改末行)
             import rt_score
             from db import connect
@@ -1230,17 +1372,31 @@ def backfill_hist(now: datetime = None) -> dict:
                     smp["stage"] = stage
         except Exception as e:                               # noqa: BLE001
             print(f"[rt] 历史回补{d}情绪失败(仅量价): {e}")
+        _carry_closing_score(samples, old_samples)       # 逐分钟情绪没算出来: 旧档里那个收盘分数留在它自己的分钟上(见 _carry_closing_score)
         ensure_db()                     # 实时库还没建的时候(新装机上第一次写它的是这个回补): 下面的 INSERT 要这张表。读档的 _day_payload 是只读的, 不建表
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         con = sqlite3.connect(str(RT_DB), timeout=30)
         con.execute("INSERT INTO rt_day(date,updated_at,n,payload) VALUES(?,?,?,?) "
                     "ON CONFLICT(date) DO UPDATE SET updated_at=excluded.updated_at,"
                     "n=excluded.n,payload=excluded.payload",
-                    (d, time.strftime("%Y-%m-%d %H:%M:%S"), len(samples),
+                    (d, stamp, len(samples),
                      # 这一天的 ETF 是哪一组: 沿用旧档的记录(分钟样本是 _blank 造的、带着改版后才有的键, 不能拿键去认)
                      json.dumps({"samples": samples, **({"etf": old_payload["etf"]} if old_payload and old_payload.get("etf") else {})},
                                 ensure_ascii=False)))
         con.commit()
         con.close()
+        with _lock:
+            # 回补的是内存里正显示的那一天、内存里还是半日档 → 内存换成重建出来的这一份(和库里那一行是同一份)。
+            # 以前只写库: 15:06 的盘后重建没拿到分钟线、只存下收盘一个点, 15:35 的自动回补(或者手动的一键回补)把库里补全了,
+            # 页面的默认视图读的是内存 — 到第二天开盘(或者重启)之前显示的还是那一个点。
+            # 内存里已经是走完的一天的不换: 那一份比分钟重建的全(这里能走到, 说明回补跑到一半内存被别的线程换过了)。
+            # 换进去的那一份末点没有分数、内存里最后那个点有(逐分钟情绪没算出来、旧档又是截尾的: 分数留在它原来那个分钟上, 没到 15:00)
+            # 也不换 — 换了「实时情绪」那张卡就从有数变成「--」
+            loses = (bool(_state["samples"]) and _state["samples"][-1].get("score") is not None
+                     and samples[-1].get("score") is None)
+            if _state["date"] == d and not _day_complete(_state["samples"]) and not loses:
+                _state.update(samples=samples, updated_at=stamp)
+                _mem_from.update(date=d, old=not (old_payload and old_payload.get("etf") == "national"))   # 和 _load_today_locked 读回这一行时记的一样
         _forget_archives(days=True)            # 以前的存档日被重写了: 昨日曲线读的是存档, 一起作废
         (repaired if old_samples else filled).append(d)
         print(f"[rt] 历史回补 {d}: {len(samples)}点"
@@ -1353,11 +1509,13 @@ def backfill_now() -> str:
 # ── D1-23b: 同花顺式量额副图数据 ──
 
 _mkline_cache = {}          # code -> (day, bars)
-_mk_fail = {"at": None}     # 上一次一根都没取到的时刻(见 _mkline)
+_mk_fail = {}               # code -> 上一次「接口是通的、却没有这个代码的分钟线」的时刻(见 _mkline): 只退避这一个代码
+_mk_fail_all = {"at": None}  # 上一次连不上 / 状态码不对的时刻(见 _mkline): 不是哪一个代码的事, 所有代码一起退避
 _MKLINE_HOLD = 60           # 秒: 取不到之后这么久之内不再去要
 _yday_anchor_cache = {}
 _yday_curve_cache = {}
 _yday_etf_curve_cache = {}  # 显示日 -> 昨日 ETF 曲线(见 _yday_etf_curve)
+_prev_amt2_cache = {}        # 显示日 -> 前一交易日采到的全天深市成交额(见 _prev_amt2)
 
 
 def _mkline(code: str = "sh000001", n: int = 800) -> list:
@@ -1366,25 +1524,36 @@ def _mkline(code: str = "sh000001", n: int = 800) -> list:
     n=800(原640): 盘中今日占~80根时, 640窗口边缘截断前交易日头部
     (实测Nov11仅剩1053起158根→昨日虚线10:53后才可见); 800覆盖
     今日242+昨日242+前日242=726余74根。API实测n>=1000时反降至320根。
-    一根都没取到(断网 / 超时 / 正文不是 JSON)之后一分钟内不再去要: 昨日曲线里「形态暂时取不到」的那一份不缓存、
-    每次页面刷新都会重算 — 没有这道闸就是每 10 秒 9 个 curl、每个最长等 10 秒。"""
+    一根都没取到之后一分钟内不再去要: 昨日曲线里「形态暂时取不到」的那一份不缓存、每次页面刷新都会重算 —
+    没有这道闸就是每 10 秒 9 个 curl、每个最长等 10 秒。退避分两种(2026-12-11):
+    - 接口是通的(HTTP 200, 正文是完整的 JSON), 只是没有这个代码的数据 → 只退避这一个代码。以前所有代码共用一次退避: 8 只 ETF 是并行去要的,
+      限流的时候常常只有一只回空, 那一只就把别的 7 只和上证(昨日累计额的曲线靠它)一起挡住; 它要是稳定回空, 每回重试都再挡一分钟。
+    - 连不上 / 状态码不对 / 200 却不是完整的 JSON → 所有代码一起退避: 那不是哪一个代码的事。两条曲线先后出网(上证 1 个 curl、ETF 8 个并行),
+      各退各的话头一个请求最长等 20 秒、每分钟 9 个 curl; 一起退避是最多 10 秒、每分钟 1 个。
+      「200 却不是完整的 JSON」是响应头到了、正文传到一半卡住直到超时 —— `_curl` 那时回的就是 200 加半截正文(2026-12-11 拿本机回环服务实测),
+      只看状态码会把它当成「这个代码没有数据」"""
     today = time.strftime("%Y-%m-%d")
     c = _mkline_cache.get(code)
     if c and c[0] == today and c[1]:
         return c[1]
-    failed = _mk_fail["at"]
-    if failed is not None and time.time() - failed < _MKLINE_HOLD:
+    now = time.time()
+    if any(v is not None and now - v < _MKLINE_HOLD for v in (_mk_fail.get(code), _mk_fail_all["at"])):
         return []
     from probe_rt import _curl
     import json as _json
-    _, body = _curl(f"https://ifzq.gtimg.cn/appstock/app/kline/mkline"
-                    f"?param={code},m1,,{n}", timeout=10)
+    status, body = _curl(f"https://ifzq.gtimg.cn/appstock/app/kline/mkline"
+                         f"?param={code},m1,,{n}", timeout=10)
+    got = None
     try:
-        bars = _json.loads(body)["data"][code]["m1"]
+        got = _json.loads(body)
+        bars = got["data"][code]["m1"]
     except (ValueError, KeyError, TypeError):
         bars = []
     if not bars:
-        _mk_fail["at"] = time.time()
+        if status == 200 and isinstance(got, dict):
+            _mk_fail[code] = now                 # 接口是通的、正文是完整的 JSON, 只是这个代码没有数据: 只退避它自己
+        else:
+            _mk_fail_all["at"] = now             # 连不上 / 状态码不对 / 200 却不是完整的 JSON: 不是哪一个代码的事, 所有代码一起退避
         return []
     _mkline_cache[code] = (today, bars)
     return bars
@@ -1472,7 +1641,7 @@ def _etf_day_total(date_iso: str) -> float | None:
 
 
 _ETF_BASKET_TOL = 0.10      # 采到的 ETF 累计额和官方合计差不到这个比例, 就算同一组
-_ETF_CHECK_FROM = "14:55"   # 最后一个带着 ETF 累计额的采样早于这一刻就不核数(见 _same_etf_basket)
+_DAY_TOTAL_FROM = "14:55"   # 「采到的全天累计额」只认最后一个带着它的采样不早于这一刻的: 没采到收盘的是半路的数(ETF / 上证 / 深市的成交额都按它)
 
 
 def _last_etf_sample(samples: list):
@@ -1482,14 +1651,14 @@ def _last_etf_sample(samples: list):
 
 
 def _sampled_etf_final(date_iso: str):
-    """某一天的存档里「采到的全天 ETF 累计额」(亿): 最后一个带着它的采样点的那个值, 要那个采样离收盘很近(不早于 _ETF_CHECK_FROM)。
+    """某一天的存档里「采到的全天 ETF 累计额」(亿): 最后一个带着它的采样点的那个值, 要那个采样离收盘很近(不早于 _DAY_TOTAL_FROM)。
     累计额是从开盘起算的, 采样从几点开始不要紧; 要紧的是采到了收盘没有 — 没采到的(盘中停了机; 或者采样到了收盘、ETF 那一路
     却在收盘前就断了: 历史回补重建的半日档只把采到的值带到原来的末点、下午起接口一直没回全)是半路的数, 不当「昨日总量」。
     没有这一天的存档 / 不合要求 / 一个都没有 → None"""
     if not date_iso:
         return None
     last = _last_etf_sample(_day_samples(date_iso) or [])
-    return last["etf"] if last and str(last["t"])[:5] >= _ETF_CHECK_FROM else None
+    return last["etf"] if last and str(last["t"])[:5] >= _DAY_TOTAL_FROM else None
 
 
 def _same_etf_basket(date_iso: str) -> bool:
@@ -1498,7 +1667,7 @@ def _same_etf_basket(date_iso: str) -> bool:
     合计碰巧差不差都算不同组 — 11-20 两组合计只差几个点, 按比例分就分错了)。不看采样点里带不带改版后才有的键:
     改版前的半日档被新代码回补重建之后样本也带着那些键(_blank 给的), 按键认会认错。
     新的一组再核一下数: 这一天走完了、行情库里有官方合计, 采到的合计却差了一成以上(某只整天没回之类)→ 也算不同组(采到的数不可靠)。
-    只有最后一个带着 ETF 累计额的采样离收盘很近(不早于 _ETF_CHECK_FROM)才核: 收盘前那一段没回全的时候(12-07 实测最后 10 分钟
+    只有最后一个带着 ETF 累计额的采样离收盘很近(不早于 _DAY_TOTAL_FROM)才核: 收盘前那一段没回全的时候(12-07 实测最后 10 分钟
     占全天的一成), 半路的累计额比官方合计少一截, 拿它核会把对的一天判成另一组。
     这一天还没走完(盘中, 采到的本来就少)、没有这一天的存档、或者还没有官方数 → True"""
     if not date_iso:
@@ -1513,7 +1682,7 @@ def _same_etf_basket(date_iso: str) -> bool:
         return True
     last = _last_etf_sample(samples)
     official = _etf_day_total(date_iso)
-    if not last or not official or str(last["t"])[:5] < _ETF_CHECK_FROM:
+    if not last or not official or str(last["t"])[:5] < _DAY_TOTAL_FROM:
         return True
     return abs(last["etf"] / official - 1) <= _ETF_BASKET_TOL
 
@@ -1522,7 +1691,7 @@ def _mkline_etf_shape(prev: str) -> tuple:
     """前一交易日 prev(ISO)在腾讯最近 800 根分钟线里的形态: 国家队 8 只每分钟的量加在一起 →
     ({HH:MM: 那一分钟的量}(没累计) | None, 完不完整)。
     D1-26 / P4③: 8 只并行拉取(串行 8 秒 → 并行约 1 秒)。只取 prev 那一天的: 哪一只的窗口里没有这一天的整段
-    (窗口头部截掉了)就不算它。完不完整 = 8 只是不是都取到了: 不完整的(断网 / 超时 / 被退避跳过)得重试;
+    (窗口头部截掉了)就不算它。完不完整 = 8 只是不是都取到了: 不完整的(断网 / 超时 / 正在退避)得重试;
     「那一天不在窗口里」(都取到了、只是没有那一天)永远是这样"""
     import collections
     from concurrent.futures import ThreadPoolExecutor
@@ -1543,8 +1712,8 @@ def _mkline_etf_shape(prev: str) -> tuple:
     for day_bars in usable:
         for b in day_bars:
             volsum[f"{b[0][8:10]}:{b[0][10:12]}"] += float(b[5])
-    # 8 只都取到了才算完整: 有的没取到(断网 / 超时, 或者被一分钟内的退避跳过 — 8 只并行, 一只先失败, 同批里还没发出去的
-    # 都会被跳过)→ 形态照给(少几只, 按比例缩放之后差得不多), 但这一份不完整, 调用方不缓存它、下一次再取。
+    # 8 只都取到了才算完整: 有的没取到(断网 / 超时, 或者正在按代码退避的那一分钟里)→ 形态照给(少几只, 按比例缩放之后差得不多),
+    # 但这一份不完整, 调用方不缓存它、下一次再取。
     # 以前少几只的也当「完整」缓存, 一整天都是少几只的形态
     return (dict(volsum) or None), all(bool(bars) for bars in fetched)
 
@@ -1761,9 +1930,11 @@ def _norm(ymd: str) -> str:
 QT_IDX_URL = "https://qt.gtimg.cn/q=" + ",".join(c for c, _n in IDX_ORDER)
 QT_GLOBAL = (("hkHSI", "恒生指数"), ("hkHSTECH", "恒生科技"), ("usDJI", "道琼斯"), ("usIXIC", "纳斯达克"), ("usINX", "标普500"))
 QT_GLOBAL_URL = "https://qt.gtimg.cn/q=" + ",".join(c for c, _n in QT_GLOBAL)
-# 新浪: (代码, 名称, 最新价在第几个字段, 昨收 / 昨结在第几个字段)。字段没有官方文档, 2026-12-05 按真实返回逐个对过:
+# 新浪: (代码, 名称, 最新价在第几个字段, 昨收 / 昨结在第几个字段)。字段没有官方文档, 按真实返回逐个对过(2026-12-05、12-11 两次):
 # 期货 hf_ 开头: [0] 最新 [2] 买价 [3] 卖价 [4] 最高 [5] 最低 [7] 昨结 [8] 开盘;
-# 外汇 / 美元指数: [1] 最新 [5] 昨收 [6] 最高 [7] 最低(离岸人民币 [1] − [5] = 报文里的涨跌额 0.0055, 对得上)。
+# 外汇 / 美元指数: [1] 最新 [5] 昨收 [6] 最高 [7] 最低。[3] 也是个和昨收很近的数(两次实测差 0.001 / 0.014), 哪一个才是昨收没有被证实:
+#   12-05 的报文里「最新 − [5]」等于报文自己给的涨跌额, 12-11 的是「最新 − [3]」; 东财给的昨收 12-11 和 [5] 只差 0.0001。
+#   按哪一个算, 涨跌幅差 0.01 ~ 0.02 个百分点 — 取 [5]
 # 「美元/离岸人民币」的涨跌是这一对汇率的: 涨 = 人民币贬 — 名字里带上「美元/」, 免得红字被读成人民币升值
 SINA_GLOBAL = {"hf_CHA50CFD": ("A50期货", 0, 7), "fx_susdcnh": ("美元/离岸人民币", 1, 5), "DINIW": ("美元指数", 1, 5),
                "hf_GC": ("COMEX黄金", 0, 7), "hf_CL": ("NYMEX原油", 0, 7)}

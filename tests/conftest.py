@@ -295,9 +295,11 @@ def _isolate_realtime(tmp_path, monkeypatch):
     (core / "data").mkdir(parents=True)
     shutil.copy(CORE / "config.yaml", core / "config.yaml")
     monkeypatch.setattr(rt, "CORE", core)
-    for name, fresh in (("_mk_fail", {"at": None}), ("_breadth_last", {"at": None, "v": None, "fail": None}),
+    for name, fresh in (("_mk_fail", {}), ("_mk_fail_all", {"at": None}), ("_breadth_last", {"at": None, "v": None, "fail": None}),
                         ("_q_cache", {"at": None, "v": None, "fail": []}), ("_etf_refill", {"date": None, "tries": 0}),
-                        ("_mem_from", {"date": None, "old": False})):
+                        ("_mem_from", {"date": None, "old": False}),
+                        ("_prev_amt2_cache", {}),                 # 前一交易日存档里采到的深市全天成交额(读的是实时库, 换了库就得清)
+                        ("_flat_cache", {"sig": None, "days": {}})):   # 个股日线库里各天的平盘家数(签名里带着库的路径, 这里清掉是双保险)
         monkeypatch.setattr(rt, name, fresh, raising=False)
 
 

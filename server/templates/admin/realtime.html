@@ -139,6 +139,10 @@ function align(data) {
   return {S, SLOTS, A, last, meta: data.meta || {}, cummax};
 }
 
+// 显示的是不是服务器「今天」的这一份(接口的 now 是服务端的时刻): 午休里、收盘后 live 是假的, 但那还是今天 —
+// 「今天还没有…」(来源暂时没给)和「这一天的存档里没有…」(以前的日子, 定型了)该写哪一句按它判, 不按 live
+const showsToday = data => !!(data && data.now && data.date && String(data.now).slice(0, 10) === data.date);
+
 // ── 指标卡 ──
 const shQuote = () => ((curQuotes && curQuotes.idx) || []).find(x => x.code === 'sh000001') || null;
 const quoteDay = q => {                         // 上证那条行情属于哪一天('YYYY-MM-DD'): 和显示日同一天才拿它当开高低收
@@ -148,6 +152,7 @@ const quoteDay = q => {                         // 上证那条行情属于哪�
 };
 function renderKpis(data, D) {
   const {A, last, meta} = D, out = [];
+  const todayShown = !!data.live || showsToday(data);            // 和分时小图上的那句同一个判法: 交易时段里, 或者显示的就是今天
   const tile = (label, value, delta, sub, sub2) => `<div class="rtk"><div class="rtk-l">${esc(label)}</div>
     <div class="rtk-v">${value}</div><div class="rtk-d ${delta.cls || ''}">${delta.html || ''}</div>
     <div class="rtk-s">${sub || ''}</div><div class="rtk-s">${sub2 || ''}</div></div>`;
@@ -189,7 +194,8 @@ function renderKpis(data, D) {
     {cls: dir(same ? vs : vsAll), html: `${same ? '较昨日同时刻' : '较昨日全天'} ${sgn(same ? vs : vsAll)}%`},
     has2 ? `沪 ${yiText(amt)} · 深 ${yiText(amt2)}`
       : (amt2 != null ? `沪 ${yiText(amt)} · 深 ${yiText(amt2)} · ${meta.prev_amt == null ? '昨日两市的数行情库里不齐' : '昨日深市的数行情库里还没有'}`
-                      : '这一天的存档里没有深市的数'),
+                      : (todayShown ? (last.t ? '今天还没有深市的数(快照接口没给)' : '09:30 起有分时')
+                                    : '这一天的存档里没有深市的数')),
     prevTotal ? `昨日全天 ${yiText(prevTotal)}${proj != null ? ` · 预计全天 ${yiText(proj)}` : ''}` : ''));
   // ③ 实时情绪: 和收盘评分同口径。V1 对照; 更新链跑完之后库里那一天的评分
   const scores = A.map(x => x.score).filter(v => v != null);
@@ -210,13 +216,23 @@ function renderKpis(data, D) {
     if (m != null) st.close++;
     return m;                                                  // 都没有: undefined → 「--」
   };
-  const noteOf = (st, what) => (st.close ? (st.tick ? '含收盘值(行情库)' : '收盘值(行情库)') : (st.tick ? '' : `这一天的存档里没有${what}`));
+  const noteOf = (st, what) => (st.close ? (st.tick ? '含收盘值(行情库)' : '收盘值(行情库)')
+                                        : (st.tick ? '' : (todayShown ? (last.t ? `今天还没有${what}` : '09:30 起有分时')
+                                                                     : `这一天的存档里没有${what}`)));
   const s1 = {tick: 0, close: 0};
   const zt = pick('zt', 'zt_count', s1), dt = pick('dt', 'dt_count', s1), zb = pick('zb', 'zb_rate', s1), lb = pick('lb', 'lb_max', s1), jl = pick('jl', 'jl_rate', s1);
   out.push(tile('涨停 / 跌停', `${num(zt, 0)}<span class="rtk-u">/ ${num(dt, 0)}</span>`,
     {html: `炸板率 ${num(zb, 1)}%`}, `最高 ${num(lb, 0)} 板 · 接力率 ${num(jl, 1)}%`, noteOf(s1, '涨停结构')));
   const s2 = {tick: 0, close: 0};
-  const up = pick('up', 'up_count', s2), down = pick('down', 'down_count', s2), flat = lastOf(A, 'flat');
+  // 三个数各取各的(收盘值优先, 收盘值里缺的才用采样里的)。「上涨占比」的分母里要有平盘 — 行情库的收盘值只记上涨 / 下跌
+  // (按 pct_chg > 0 / < 0 数的, 平盘两边都不算; 2026-12-10 的生产库 4671 / 786 / 123: 不算平盘是 85.6%, 算上是 83.7%, 平盘多的日子差 2 个多点)。
+  // 收盘的平盘家数服务端从个股日线库数出来(mood.flat_count); 服务端没给(个股日线库里还没有这一天)就用采样里的(东财口径, 和收盘的差几只);
+  // 一个都没有(改版前的存档日、库里也没有)只能不算它, 占比偏高一两个点, 平盘写「--」。
+  // 上涨 / 下跌要成对(同一个范围、同一个时刻), 而且得两个都有: 行情库的收盘值里缺一个的时候(生产库里没见过, 它们是一起写的)不拿采样里的那一个来配
+  // (460 / 890 这种数没有意义), 两个都没有的时候也不拿收盘的平盘来配采样里的那一对 — 三个都用采样里的
+  const paired = mood.up_count != null && mood.down_count != null;
+  const pick2 = (k, mk) => pick(k, paired ? mk : null, s2);
+  const up = pick2('up', 'up_count'), down = pick2('down', 'down_count'), flat = pick2('flat', 'flat_count');
   const all = (up != null && down != null) ? up + down + (flat || 0) : null;
   out.push(tile('上涨 / 下跌家数', `${num(up, 0)}<span class="rtk-u">/ ${num(down, 0)}</span>`,
     {cls: dir((up != null && down != null) ? up - down : null), html: `上涨占比 ${num(all ? up / all * 100 : null, 1)}%`},
@@ -408,6 +424,7 @@ function render(data, blank) {
     prior.map(p => tipRow(T.muted, sgn(p.pts[i], 1), p.date.slice(5))).join('');
   // 图例在标题下面一行(标题靠左、图例靠右): 同一行排的话, 三个图例项 + 长标题在 300px 宽的图里会压到一起(实测)
   const axis1 = (opt) => ({type: 'value', axisLabel: {color: T.muted}, splitLine: {lineStyle: {color: T.grid}}, ...opt});
+  const tidy = v => Math.round(v * 1e6) / 1e6;                        // 只去掉加减出来的浮点尾巴: ECharts 把轴的上下限也当刻度写在两头, −17.1 + 20 会写成 2.8999999999999986
   const legend1 = {right: 4, top: 0, itemWidth: 16, itemHeight: 8, textStyle: {fontSize: 11, color: T.ink2}};
   const legend2 = {...legend1, top: 17};
   const HEAD2 = {left: 40, right: 14, top: 36, bottom: 40};            // 两行表头下面才是图
@@ -443,7 +460,7 @@ function render(data, blank) {
             left: 4, top: 2, textStyle: {fontSize: 11, color: T.muted}},
     tooltip: {trigger: 'axis', formatter: ps => tipScore(ps[0].dataIndex), transitionDuration: 0},
     xAxis: thsX(true),
-    yAxis: scOpen != null ? axis1({min: scOpen - 20, max: scOpen + 20}) : axis1({}),
+    yAxis: scOpen != null ? axis1({min: tidy(scOpen - 20), max: tidy(scOpen + 20)}) : axis1({}),
     series: [{name: '情绪(放大)', type: 'line', data: scoreData,
       showSymbol: false, clip: true,
       lineStyle: {width: 1.6, color: T.pal[2]}, itemStyle: {color: T.pal[2]},
@@ -497,8 +514,13 @@ function render(data, blank) {
   const small = (id, title, opt) => chart(id).setOption({
     ...chartOpt(), grid: {left: 44, right: 14, top: 30, bottom: 40}, title: title1(title),
     tooltip: {trigger: 'axis', transitionDuration: 0}, xAxis: thsX(true), ...opt}, true);
-  const noData = (id, title, what) => chart(id).setOption({...chartOpt(), title: {
-    text: title, subtext: `这一天的存档里没有${what}`, left: 'center', top: 'middle',
+  // 盘中而没有数(2026-12-11 拿真实数据源演练: tushare 解析不了域名、涨停名单走了东财降级源, 没有逐股连板数 → 采样点里 lbd 是空的):
+  // 写「今天还没有…」和原因。写成「这一天的存档里没有」会让人以为部署没生效。按「显示的是不是今天」判(见 showsToday), 不按 live —
+  // 来源一上午不可用时, 午休里(不是交易时段)不能写回「这一天的存档里没有」、12:55 再换过来。
+  // 开盘前(09:15 ~ 09:30)采样还没落进任何一分钟, 三张图也都是空的: 那时写中性的那一句, 不写原因 — 接口是取到了的, 只是还没有分钟
+  const todayShown = data.live || showsToday(data);
+  const noData = (id, title, what, liveNote) => chart(id).setOption({...chartOpt(), title: {
+    text: title, subtext: !todayShown ? `这一天的存档里没有${what}` : (last.t ? liveNote : '09:30 起有分时'), left: 'center', top: 'middle',
     textStyle: {fontSize: 12, color: T.ink2}, subtextStyle: {fontSize: 12, color: T.muted}}}, true);
   const linePair = (n1, d1, n2, d2) => [[n1, d1, T.red], [n2, d2, T.aqua]].map(([n, d, color]) => {
     const lone = d.some((v, j) => v != null && (j === 0 || d[j - 1] == null) && (j === d.length - 1 || d[j + 1] == null));
@@ -519,7 +541,7 @@ function render(data, blank) {
         return `<b>${esc(x.t)}</b>` + tipRow(T.red, num(x.zt, 0), '涨停') + tipRow(T.aqua, num(x.dt, 0), '跌停') +
           tipRow(T.muted, num(x.zb, 1) + '%', '炸板率') + tipRow(T.muted, num(x.lb, 0), '最高连板') + tipRow(T.muted, num(x.jl, 1) + '%', '接力率');}},
       yAxis: axis1({min: 0}), series: linePair('涨停', ztLine, '跌停', dtLine)});
-  else noData('pool', '涨停 / 跌停家数', '涨停结构');
+  else noData('pool', '涨停 / 跌停家数', '涨停结构', '今天还没有涨停结构(快照接口没取到)');
   const upLine = A.map(x => x.up ?? null), downLine = A.map(x => x.down ?? null);
   if (upLine.some(v => v != null) || downLine.some(v => v != null))
     small('breadth', '上涨 / 下跌家数(分时)', {
@@ -527,9 +549,9 @@ function render(data, blank) {
       tooltip: {trigger: 'axis', transitionDuration: 0, formatter: ps => {
         const x = A[ps[0].dataIndex] || {}, all = (x.up ?? 0) + (x.down ?? 0) + (x.flat ?? 0);
         return `<b>${esc(x.t)}</b>` + tipRow(T.red, num(x.up, 0), '上涨') + tipRow(T.aqua, num(x.down, 0), '下跌') +
-          tipRow(T.muted, num(x.flat, 0), '平盘') + tipRow(T.muted, all ? (x.up / all * 100).toFixed(1) + '%' : '--', '上涨占比');}},
+          tipRow(T.muted, num(x.flat, 0), '平盘') + tipRow(T.muted, all ? (x.up / all * 100).toFixed(1) + '%' : '--', '上涨占比(采样)');}},   // 标明是采样里那一刻的: 走完的一天指标卡上那个用的是收盘值, 和 15:00 这一格不是一个数(12-10: 83.7% 对 83.2%)
       yAxis: axis1({min: 0}), series: linePair('上涨', upLine, '下跌', downLine)});
-  else noData('breadth', '上涨 / 下跌家数', '涨跌家数(收盘值见指标卡)');
+  else noData('breadth', '上涨 / 下跌家数', '涨跌家数(收盘值见指标卡)', '今天还没有涨跌家数(接口没取到; 盘中每 15 秒采一次)');
   const lbd = lastOf(A, 'lbd', 60);
   if (lbd && Object.keys(lbd).length) {
     const ks = Object.keys(lbd).map(Number).sort((a, b) => a - b);
@@ -541,7 +563,7 @@ function render(data, blank) {
       series: [{type: 'bar', data: ks.map(k => [`${k} 板`, lbd[k]]), barMaxWidth: 24,
                 itemStyle: {color: T.red, borderRadius: [4, 4, 0, 0]},
                 label: {show: true, position: 'top', color: T.ink2, fontSize: 11}}]});
-  } else noData('ladder', '连板梯队', '连板梯队');
+  } else noData('ladder', '连板梯队', '连板梯队', lbd && !Object.keys(lbd).length ? '今天还没有涨停的(名单里一只都没有)' : '今天还没有连板梯队(涨停名单的来源没给逐股连板数)');   // lbd 是空对象 = 来源给了名单、那一刻一只涨停的都没有; 是空值 = 来源没给
 
   renderKpis(data, D);
   renderStrips(data);

@@ -203,6 +203,23 @@ test('时间轴: 午休两头的 11:30 和 13:00 是挨着的两个类目 — 13
   check('score', H_SMALL, tight, true);
 });
 
+test('波动放大: 纵轴两头的刻度文字不带浮点尾巴(开盘 −17.1 时上下限算出来是 2.8999999999999986, 顶上那行字长出了画布, 被裁成「999986」)', async () => {
+  const yTexts = svg => [...svg.matchAll(/<text([^>]*)>([^<]*)<\/text>/g)].map(m => {   // 纵轴上的刻度文字(网格左边那一列里的纯数字)
+    const t = /transform="translate\(([-\d.]+) ([-\d.]+)\)"/.exec(m[1]), text = m[2].trim();
+    return {text, x: t ? +t[1] : null};
+  }).filter(l => /^[-\d.]+$/.test(l.text) && l.x != null && l.x < 40).map(l => l.text);
+  for (const sc of [-17.1, 12.3, -12.3, 0.1, 3.3, 58.6, -58.6, 0]) {
+    const d = S.live();
+    for (const x of d.samples) if (x.t >= '09:30') x.score = sc;            // 开盘分 = sc, 之后一直是它: 线是一条平线, 只看轴
+    const P = await loaded({width: 400, responses: {'api/rt/latest': () => d}}, H_SMALL);
+    const c = chart(P, 'zoom'), texts = yTexts(render(c));
+    assert(texts.length >= 2 && texts.every(t => /^-?\d+(\.\d)?$/.test(t)), `${sc}: ${texts.join(',')}`);
+    if (sc === -17.1) assert(texts.join() === '-37.1,-30,-20,-10,0,2.9', texts.join());   // 修之前最后一行就是那串 2.8999999999999986
+    const axis = c.getModel().getComponent('yAxis', 0).axis.scale.getExtent();
+    assert(Math.abs(axis[0] - (sc - 20)) < 1e-9 && Math.abs(axis[1] - (sc + 20)) < 1e-9, `${sc}: 上下限被改了: ${axis}`);   // 只去掉浮点的尾巴, 窗口还是开盘 ±20
+  }
+});
+
 (async () => {
   (await Promise.all(pending)).forEach(line => console.log(line));
   console.log((bad ? 'SOME FAILED' : 'ALL TESTS PASS') + ` passed ${n - bad} failed ${bad}`);

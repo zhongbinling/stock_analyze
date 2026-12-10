@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """实时行情页改版(2026-12-05, docs/开发计划-实时行情页.md): 采样点多记的字段 / 涨跌家数 / 接口多给的数据 /
 指数与外围行情的解析。外部接口一律用替身(probe_rt._curl 按地址回罐头), 库都在临时目录里, 不碰生产库、不联网。"""
+import itertools
 import json
 import shutil
 import sqlite3
@@ -93,12 +94,14 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "_thread", None)
     monkeypatch.setattr(rt, "_gap_cooldown", {"until": None})
     for name in ("_day_cache", "_yday_curve_cache", "_yday_etf_curve_cache", "_yday_anchor_cache", "_mkline_cache",
-                 "_prior_cache", "_comps_cache", "_bands_cache", "_etf_list_cache", "_mk_fail"):
-        monkeypatch.setattr(rt, name, {} if name != "_mk_fail" else {"at": None}, raising=False)
+                 "_prior_cache", "_comps_cache", "_bands_cache", "_etf_list_cache", "_mk_fail", "_prev_amt2_cache"):
+        monkeypatch.setattr(rt, name, {}, raising=False)
+    monkeypatch.setattr(rt, "_mk_fail_all", {"at": None}, raising=False)              # 分钟线连不上 / 状态码不对的时刻(所有代码一起退避)
     monkeypatch.setattr(rt, "_breadth_last", {"at": None, "v": None, "fail": None}, raising=False)   # fail: 两个域都不通的时刻(45 秒退避)
     monkeypatch.setattr(rt, "_q_cache", {"at": None, "v": None, "fail": []}, raising=False)
     monkeypatch.setattr(rt, "_etf_refill", {"date": None, "tries": 0}, raising=False)   # 盘中部署那一天「重启前那一段」的 ETF 要不要补
     monkeypatch.setattr(rt, "_mem_from", {"date": None, "old": False}, raising=False)   # 内存里的采样是不是从改版前写的那一行读来的
+    monkeypatch.setattr(rt, "_flat_cache", {"sig": None, "days": {}}, raising=False)    # 个股日线库里各天的平盘家数
     net = Net()
     monkeypatch.setattr(probe_rt, "_curl", net)
     return {"rt": rt, "mp": monkeypatch, "db": tmp_path / "realtime.db", "core": core, "net": net}
@@ -221,7 +224,7 @@ def test_minute_samples_carry_the_new_keys(env):
 
 def test_rebuilding_a_day_keeps_what_the_ticks_recorded_minute_by_minute(env):
     """盘后重建会把 15 秒一档的原始采样换成分钟线(价格更准), 采样里那些只有盘中才采得到的字段(涨跌家数、连板梯队、
-    深市成交额、分量…)要按「这一分钟之前最近一次采样」带过去; 旧档没覆盖到的分钟留空, 不往后编"""
+    深市成交额…)要按「这一分钟之前最近一次采样」带过去; 旧档没覆盖到的分钟留空, 不往后编。分量不带(一天只留一份, 见下一条)"""
     ticks = [{"t": "09:30:06", "zt": 11, "jl": 10.3, "etf": 5.4, "dt": 2, "zb": 20.0, "lb": 2, "lbd": {"1": 9, "2": 2},
               "hi": 1.5, "lo": 0.9, "amt2": 100.0, "up": 300, "down": 100, "flat": 5, "c": {"zt_count": -50.0}},
              {"t": "09:31:40", "zt": 14, "jl": 12.6, "etf": 7.5, "dt": 3, "zb": 25.0, "lb": 3, "lbd": {"1": 11, "2": 2, "3": 1},
@@ -230,9 +233,9 @@ def test_rebuilding_a_day_keeps_what_the_ticks_recorded_minute_by_minute(env):
     REAL_CARRY(fresh, ticks)
     assert fresh[0]["t"] == "09:30"
     assert (fresh[0]["up"], fresh[0]["dt"], fresh[0]["lbd"], fresh[0]["amt2"], fresh[0]["c"], fresh[0]["hi"]) == (
-        300, 2, {"1": 9, "2": 2}, 100.0, {"zt_count": -50.0}, 1.5)
+        300, 2, {"1": 9, "2": 2}, 100.0, None, 1.5)
     assert fresh[1]["t"] == "09:31"                                        # 09:31:40 落在 09:31 这一分钟
-    assert (fresh[1]["up"], fresh[1]["dt"], fresh[1]["lbd"], fresh[1]["c"]) == (400, 3, {"1": 11, "2": 2, "3": 1}, {"zt_count": -40.0})
+    assert (fresh[1]["up"], fresh[1]["dt"], fresh[1]["lbd"], fresh[1]["c"]) == (400, 3, {"1": 11, "2": 2, "3": 1}, None)
     assert fresh[2]["t"] == "09:32"                                        # 旧档到 09:31 为止: 之后留空
     assert all(fresh[2][k] is None for k in ("zt", "jl", *NEW_KEYS))
     fresh2 = [{"t": "09:30"}]
@@ -257,7 +260,7 @@ def test_backfill_after_close_fuses_the_closing_breadth_into_the_last_point(env)
     first, mid, last = rt._state["samples"]
     assert [x["t"] for x in (first, mid, last)] == ["09:30", "09:45", "15:00"]
     assert first["up"] is None and first["zt"] is None and first["cumamt"] == 0.0    # 这一分钟之前还没有采样: 留空
-    assert (mid["up"], mid["dt"], mid["lbd"], mid["amt2"], mid["c"]) == (900, 10, {"1": 25, "2": 5, "4": 2}, 3300.0, {"zt_count": -80.0})
+    assert (mid["up"], mid["dt"], mid["lbd"], mid["amt2"], mid["c"]) == (900, 10, {"1": 25, "2": 5, "4": 2}, 3300.0, None)
     assert (last["score"], last["etf"]) == (-11.0, 580.9)                          # 终值融合末点
     assert (last["up"], last["down"], last["flat"]) == (BREADTH["up"], BREADTH["down"], BREADTH["flat"])
     assert last["dt"] == 57 and last["lbd"] == {"1": 28, "2": 5, "3": 2, "6": 1} and last["c"] == {"zt_count": -93.2, "chg": -34.9, "rsi": -12.8}
@@ -1342,7 +1345,15 @@ def test_components_are_kept_on_the_latest_sample_that_has_them(env):
     rt._state["samples"][-2]["c"] = {"zt_count": -50.0}
     got = rt._decorate({"date": "2026-12-04", "samples": list(rt._state["samples"]), "updated_at": None},
                        datetime(2026, 12, 4, 10, 0, 40))["comps"]
-    assert (got["source"], got["values"]) == ("tick", {"zt_count": -50.0})
+    # 「今日合成」= 在场的分量按权重归一(除数是在场的那些权重之和, 不是 1): 全部 15 个都在的时候两个除数一样, 分不出除错了没有
+    w = _weights()
+    assert (got["source"], got["values"], got["raw"]) == ("tick", {"zt_count": -50.0}, -50.0)
+    rt._state["samples"][-2]["c"] = {"zt_count": -50.0, "rsi": -10.0, "rsi_lin": 99.0}   # rsi_lin 不是评分用的分量: 不进来
+    got = rt._decorate({"date": "2026-12-04", "samples": list(rt._state["samples"]), "updated_at": None},
+                       datetime(2026, 12, 4, 10, 0, 40))["comps"]
+    assert got["values"] == {"zt_count": -50.0, "rsi": -10.0}
+    assert got["raw"] == round((-50.0 * w["zt_count"] - 10.0 * w["rsi"]) / (w["zt_count"] + w["rsi"]), 1)
+    assert abs(w["zt_count"] + w["rsi"] - 1) > 0.5                                           # 夹具: 这两个的权重之和离 1 很远(除数错了就分得出)
 
 
 def test_quotes_cache_lives_longer_than_one_poll_and_is_stamped_when_the_answer_arrives(env):
@@ -1413,8 +1424,9 @@ def test_an_etf_curve_whose_shape_could_not_be_fetched_is_not_cached_for_the_day
 
 
 def test_minute_bars_that_cannot_be_fetched_are_not_asked_for_again_right_away(env):
-    """腾讯分钟线取不到(断网 / 超时): 一分钟内不再去要 — 昨日曲线拿不到形态的那一种不缓存, 每次页面刷新都会重算,
-    没有这道闸就是每 10 秒 9 个 curl(每个最长等 10 秒)"""
+    """腾讯分钟线连不上(断网 / 超时): 一分钟内不再去要 — 昨日曲线拿不到形态的那一种不缓存, 每次页面刷新都会重算,
+    没有这道闸就是每 10 秒 9 个 curl(每个最长等 10 秒)。连不上不是哪一个代码的事: 所有代码一起退避
+    (每分钟 1 个 curl、头一个请求最多多等 10 秒; 接口是通的、只是某个代码没有数据的, 才只退避那一个代码, 见下一条用例)"""
     import probe_rt
     from datetime import timedelta
     rt, net, mp = env["rt"], env["net"], env["mp"]
@@ -1422,19 +1434,123 @@ def test_minute_bars_that_cannot_be_fetched_are_not_asked_for_again_right_away(e
     at = {"t": datetime(2026, 12, 7, 9, 31, 0)}
     mp.setattr(rt.time, "time", lambda: at["t"].timestamp(), raising=False)
     assert rt._mkline() == [] and len(net.calls) == 1
-    assert rt._mkline("sz159915") == [] and len(net.calls) == 1                 # 一分钟之内: 别的代码也不再去要
-    at["t"] += timedelta(seconds=61)
-    assert rt._mkline() == [] and len(net.calls) == 2                           # 过了一分钟: 再试, 还是取不到
-    assert rt._mkline("sz159915") == [] and len(net.calls) == 2                 # 从这一次失败起再等一分钟
-    at["t"] += timedelta(seconds=61)
-    assert rt._mkline("sz159915") == [] and len(net.calls) == 3
+    assert rt._mkline("sz159915") == [] and len(net.calls) == 1       # 一分钟之内: 别的代码也不去要(整个网络不通时每分钟 1 个 curl)
+    assert rt._mk_fail == {} and rt._mk_fail_all == {"at": at["t"].timestamp()}
+    at["t"] += timedelta(seconds=59)
+    assert rt._mkline() == [] and len(net.calls) == 1                   # 一分钟之内: 不再去要
+    at["t"] += timedelta(seconds=2)
+    assert rt._mkline() == [] and len(net.calls) == 2                   # 过了一分钟: 再试, 还是取不到
     bars = {"sh000001": {"m1": [["20261203093000", "1.0", "1.0", "1.0", "1.0", "100"]]},
             "sz159915": {"m1": [["20261203093100", "1.0", "1.0", "1.0", "1.0", "300"]]}}
     net.bodies["ifzq.gtimg.cn"] = (200, json.dumps({"data": bars}))
     at["t"] += timedelta(seconds=61)
-    assert rt._mkline() == bars["sh000001"]["m1"] and len(net.calls) == 4       # 通了: 照常给
-    assert rt._mkline() == bars["sh000001"]["m1"] and len(net.calls) == 4       # 取到过的按代码 + 日缓存(不只是一分钟)
-    assert rt._mkline("sz159915") == bars["sz159915"]["m1"] and len(net.calls) == 5
+    assert rt._mkline() == bars["sh000001"]["m1"] and len(net.calls) == 3       # 通了: 照常给
+    assert rt._mkline() == bars["sh000001"]["m1"] and len(net.calls) == 3       # 取到过的按代码 + 日缓存(不只是一分钟)
+    assert rt._mkline("sz159915") == bars["sz159915"]["m1"] and len(net.calls) == 4
+
+
+def test_minute_bar_back_off_is_per_code(env):
+    """接口是通的、正文是完整的 JSON, 只是某一个代码没有分钟线(HTTP 200, `data[代码]["m1"]` 是空的 / 没有这个代码): 只退避这一个代码。
+    以前一次失败记在一个全局的时刻上 — 8 只 ETF 是并行去要的, 限流的时候常常只有一只回空, 那一只就把别的 7 只和上证(昨日累计额的曲线靠它)
+    一起挡住; 它要是稳定回空, 每回重试都再挡一分钟。连不上 / 状态码不对 / 200 却不是完整的 JSON 是另一回事, 所有代码一起退避
+    (上一条用例、这一条的末尾、下一条用例)"""
+    from datetime import timedelta
+    rt, net, mp = env["rt"], env["net"], env["mp"]
+    at = {"t": datetime(2026, 12, 7, 9, 31, 0)}
+    mp.setattr(rt.time, "time", lambda: at["t"].timestamp(), raising=False)
+    bar = [["20261204093000", "1.0", "1.0", "1.0", "1.0", "100"]]
+    good = {c: {"m1": bar} for c in ("sh000001", "sz159919", "sh512880", "sz159922", "sh510320", "sh510500")}
+    net.bodies.update({"param=sz159915,m1": (200, json.dumps({"code": 0, "msg": "", "data": {"sz159915": {"m1": []}}})),
+                       "ifzq.gtimg.cn": (200, json.dumps({"data": good}))})                  # sz159915 接口是通的, 只是没有分钟线; 别的都有
+    assert rt._mkline("sz159915") == [] and len(net.calls) == 1
+    assert rt._mkline("sz159919") == bar and len(net.calls) == 2      # 刚有一只失败: 别的照常去要(以前被挡一分钟)
+    assert rt._mkline() == bar and len(net.calls) == 3                # 上证的也照常
+    assert rt._mk_fail == {"sz159915": at["t"].timestamp()}
+    assert rt._mkline("sz159915") == [] and len(net.calls) == 3      # 回空的那一只: 一分钟之内不再要
+    at["t"] += timedelta(seconds=61)
+    assert rt._mkline("sz159915") == [] and len(net.calls) == 4      # 过了一分钟: 只重试它
+    assert rt._mkline("sz159919") == bar and len(net.calls) == 4     # 取到过的按代码 + 日缓存
+    # 昨日 ETF 的形态走的是同一条路: 8 只并行里一只回空, 形态照给(少那一只)、只是不缓存; 一分钟内再要, 形态还是那一份, 不会变成「没有」
+    mp.setattr(rt, "_etf_list", lambda: [("sz159915", "159915.SZ"), ("sh512880", "512880.SH"), ("sz159922", "159922.SZ")])
+    shape = {"09:30": 200.0}
+    assert rt._mkline_etf_shape("2026-12-04") == (shape, False) and len(net.calls) == 4 + 2    # 回空的那一只被退避跳过, 另两只各要了一次
+    assert rt._mkline_etf_shape("2026-12-04") == (shape, False) and len(net.calls) == 4 + 2    # 再要一次: 不出网, 形态不变(以前这一回是 (None, False))
+    at["t"] += timedelta(seconds=61)
+    assert rt._mkline_etf_shape("2026-12-04") == (shape, False) and len(net.calls) == 4 + 3    # 过了一分钟: 只重试回空的那一只
+    # 状态码不对(限流 / 网关出错)和连不上一样: 不是哪一个代码的事, 所有代码一起退避 — 整个网络不通时每分钟 1 个 curl, 头一个请求最多多等 10 秒
+    net.bodies.update({"ifzq.gtimg.cn": (200, json.dumps({"data": good})), "param=sh510330,m1": (503, "")})   # sh510330 还没要过; sh510500 是好的
+    n0 = len(net.calls)
+    assert rt._mkline("sh510330") == [] and len(net.calls) == n0 + 1
+    assert rt._mkline("sh510500") == [] and len(net.calls) == n0 + 1 and rt._mkline("sh510330") == [] and len(net.calls) == n0 + 1
+    assert rt._mk_fail_all == {"at": at["t"].timestamp()}
+    at["t"] += timedelta(seconds=61)
+    assert rt._mkline("sh510500") == bar and len(net.calls) == n0 + 2   # 过了一分钟: 别的代码照常去要
+    # 200 却不是完整的 JSON(响应头到了、正文传到一半卡住, _curl 回的就是这样 — 下一条用例拿真的 _curl 验): 同样是所有代码一起退避
+    net.bodies["param=sh510310,m1"] = (200, '{"data":{"sh510310":{"m1":[["20261204093000"')
+    n1 = len(net.calls)
+    assert rt._mkline("sh510310") == [] and len(net.calls) == n1 + 1
+    assert rt._mkline("sh510320") == [] and len(net.calls) == n1 + 1 and rt._mkline("sh510310") == [] and len(net.calls) == n1 + 1
+    assert rt._mk_fail_all["at"] == at["t"].timestamp() and "sh510310" not in rt._mk_fail
+    at["t"] += timedelta(seconds=61)
+    assert rt._mkline("sh510320") == bar and len(net.calls) == n1 + 2
+    # 状态码不对、正文却是完整的 JSON(网关回的 JSON 错误对象): 还是算「连不上」, 所有代码一起退避
+    net.bodies.update({"param=sh510310,m1": (503, json.dumps({"code": -1, "msg": "rate limited"})),
+                       "ifzq.gtimg.cn": (200, json.dumps({"data": {**good, "sh510880": {"m1": bar}}}))})
+    n2 = len(net.calls)
+    assert rt._mkline("sh510310") == [] and len(net.calls) == n2 + 1
+    assert rt._mkline("sh510880") == [] and len(net.calls) == n2 + 1 and rt._mkline("sh510310") == [] and len(net.calls) == n2 + 1
+    assert rt._mk_fail_all["at"] == at["t"].timestamp() and "sh510310" not in rt._mk_fail
+    at["t"] += timedelta(seconds=61)
+    assert rt._mkline("sh510880") == bar and len(net.calls) == n2 + 2
+
+
+def test_minute_bars_that_arrive_half_way_are_treated_as_unreachable(monkeypatch):
+    """`_curl` 在「响应头到了、正文传到一半卡住直到超时」时回的是 (200, 半截正文)(本机回环服务实测): 它和连不上是一回事 —
+    等了整整一个超时, 别的代码多半也一样 → 所有代码一起退避。只看状态码会把它当成「接口是通的、这个代码没有数据」:
+    上证那一个 curl 等 10 秒、8 只 ETF 并行再各等 10 秒, 一分钟后又是 9 个 curl(第 11 轮 code-review 指出)。
+    不带 env 夹具: 这里要用真的 _curl(conftest 的护栏放行回环), env 会把它换成替身"""
+    from datetime import timedelta
+    import http.server
+    import threading
+    import time
+    import probe_rt
+    import server.rt as rt
+
+    class Stall(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "200")
+            self.end_headers()
+            self.wfile.write(b'{"data":{"sh000001":{"m1":[["20261204093000"')
+            self.wfile.flush()
+            time.sleep(4)                                    # 正文卡在这儿
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stall)      # 每个请求各卡各的
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    at = {"t": datetime(2026, 12, 7, 9, 31, 0)}
+    monkeypatch.setattr(rt.time, "time", lambda: at["t"].timestamp(), raising=False)
+    monkeypatch.setattr(rt, "_mkline_cache", {})
+    guard = probe_rt._curl                                 # conftest 的护栏(回环放行, 外部地址拦)
+    calls = []
+
+    def stalling_curl(url, timeout=8, referer=""):
+        calls.append(str(url).rsplit("param=", 1)[-1].split(",")[0])
+        return guard(f"http://127.0.0.1:{srv.server_port}/mkline", 1)   # 不管要哪个代码, 一律打到卡住的服务上, 1 秒超时
+    monkeypatch.setattr(probe_rt, "_curl", stalling_curl)
+    try:
+        assert rt._mkline("sz159915") == [] and calls == ["sz159915"]   # 等满 1 秒, 回的是 200 加半截正文
+        assert rt._mkline() == [] and calls == ["sz159915"]             # 上证的那一个一分钟之内不去要(以前照去, 又等 10 秒)
+        assert rt._mk_fail == {} and rt._mk_fail_all == {"at": at["t"].timestamp()}
+        at["t"] += timedelta(seconds=61)
+        assert rt._mkline() == [] and calls == ["sz159915", "sh000001"]  # 过了一分钟: 再试
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_breadth_backs_off_while_the_source_is_down(env):
@@ -1644,6 +1760,27 @@ def test_sina_price_and_previous_settlement_must_both_be_finite():
     assert rt._parse_sina(_diniw(*dxy)) == {"DINIW": {"price": dxy[0], "pct": round((dxy[0] / dxy[1] - 1) * 100, 2)}}
     # 缺了哪一个字段、整行是空的: 也不要, 不抛 IndexError
     assert rt._parse_sina('var hq_str_DINIW="06:06:42,104.9478";\n') == {} and rt._parse_sina('var hq_str_hf_GC="";\n') == {}
+
+
+SINA_1211 = (
+    'var hq_str_fx_susdcnh="01:15:13,6.679400,6.679800,6.673400,122,6.674300,6.681900,6.669700,6.679400,离岸人民币（香港）,'
+    '0.090000,0.006000,0.001828,,6.995700,6.642700,,2026-12-11";\n'
+    'var hq_str_DINIW="01:15:14,105.3678,105.3678,104.5666,10140,104.5808,105.5494,104.5354,105.3678,美元指数,2026-12-11";\n')
+
+
+def test_sina_previous_close_is_the_fifth_field_even_though_the_reply_s_own_change_uses_another_one():
+    """2026-12-11 凌晨的真实报文: 外汇那一行 18 个字段, 「[1] 最新 − [11] 涨跌额」= [3](6.6734), 不是 [5](6.6743) —
+    12-05 那一份(SINA)正好反过来(「最新 − 涨跌额」= [5])。[3] 和 [5] 哪一个叫昨收没有被证实; 东财同一天的昨收是 6.6744, 和 [5] 只差 0.0001。
+    这里取 [5], 按哪一个算涨跌幅差 0.01 ~ 0.02 个百分点。这一条把两次的真实报文都钉住: 以后要换下标, 是有意换的"""
+    import server.rt as rt
+    got = rt._parse_sina(SINA_1211)
+    cnh, dxy = (6.6794, 6.6743, 6.6734), (105.3678, 104.5808, 104.5666)          # (最新, [5], [3])
+    assert got["fx_susdcnh"] == {"price": cnh[0], "pct": round((cnh[0] / cnh[1] - 1) * 100, 2)}      # +0.08(东财 +0.08, 新浪自己的 [10] 写 +0.09)
+    assert got["DINIW"] == {"price": dxy[0], "pct": round((dxy[0] / dxy[1] - 1) * 100, 2)}          # +0.75(东财 +0.79)
+    assert rt.SINA_GLOBAL["fx_susdcnh"][1:] == (1, 5) and rt.SINA_GLOBAL["DINIW"][1:] == (1, 5)
+    by3 = {"fx_susdcnh": round((cnh[0] / cnh[2] - 1) * 100, 2), "DINIW": round((dxy[0] / dxy[2] - 1) * 100, 2)}   # 同一份报文按 [3] 算
+    assert by3 == {"fx_susdcnh": 0.09, "DINIW": 0.77}
+    assert {k: round((by3[k] - got[k]["pct"]) * 100) for k in by3} == {"fx_susdcnh": 1, "DINIW": 2}   # 两个候选差 0.01 ~ 0.02 个百分点
 
 
 def test_quotes_cache_and_component_cache_are_defined_once():
@@ -2222,7 +2359,8 @@ def test_a_row_with_one_bad_element_keeps_its_good_samples_when_read_back(env):
 
 
 def test_an_index_turnover_that_is_off_by_a_factor_of_a_thousand_is_not_used_as_the_baseline(env):
-    """生产库里上证这一列的成交额(2026-12-10 实测): 2026-01 ~ 11-27 是「千元」的量级(比元小一千倍), 11-30 起是空的; 深市的正常。
+    """生产库里上证这一列的成交额(2026-12-10 实测): 2026-01 ~ 11-27 是「千元」的量级(比元小一千倍), 11-30 起是空的; 那天看深市的是正常的
+    (12-11 再看反过来: 上证整列都是对的, 深证综指整列是空的 — 两列都靠不住, 见 _prev_amt2)。
     量级不对的当没有: 昨日曲线不拿它拉齐(以前整条线被压成几个亿)、基准改用存档里采到的、回看的指数概览里不写「7 亿」"""
     rt, mp = env["rt"], env["mp"]
     rows = [("1.000001", "2026-12-03", 3657.99, 3673.76, 3649.47, 3664.02, 4.43e8, SH_1203 * 1e5, -0.1),       # 小一千倍
@@ -2278,3 +2416,445 @@ def test_the_index_overview_of_an_archived_day_takes_shanghai_s_turnover_from_th
     m = rt.day("2026-12-04")["meta"]
     assert m["idxs"][0]["amt"] == 9000.0
 
+
+# ── 提交 1c2da8f 之后的评审(2026-12-11, 含拿真实数据源的端到端演练) ──
+
+def test_a_rebuilt_day_keeps_the_components_in_one_place_only(env):
+    """盘后重建: 分量字典只留在收盘那一点(和 tick 一样一天一份)。以前按分钟也带了一份旧的(一天多约 50 KB), 页面只读最后那一份 —
+    拿真实数据演练时, 重建出来的那一天里 10:02 那个分钟还留着一份"""
+    rt, mp, net = env["rt"], env["mp"], env["net"]
+    _mock_rt_score(mp)
+    mp.setattr(rt, "_fetch_etf_amount_yi", lambda: 580.9)
+    mp.setattr(rt, "_fetch_breadth", lambda now=None: dict(BREADTH))
+    net.bodies["minute/query?code=sh000001"] = json.dumps(
+        {"data": {"sh000001": {"data": {"data": ["0930 3680.0 100", "0945 3670.0 2e8", "1500 3618.69 538890760"]}}}})
+    rt._state.update(date="2026-12-04", updated_at="x", samples=[{
+        "t": "09:45:50", "close": 3664.0, "cumvol": 1e8, "cumamt": 3000.0, "score": -12.0, "v1": -12.0, "stage": "中性偏弱",
+        "zt": 32, "jl": 14.9, "etf": 85.1, "dt": 10, "zb": 30.0, "lb": 4, "lbd": {"1": 25, "2": 5, "4": 2},
+        "hi": 3690.0, "lo": 3650.0, "amt2": 3300.0, "up": 900, "down": 3000, "flat": 40, "c": {"zt_count": -80.0}}])
+    rt._persist_locked()
+    assert rt.backfill_today(datetime(2026, 12, 4, 15, 30)) == "ok"
+    s = rt._state["samples"]
+    assert [x["t"] for x in s if x.get("c")] == ["15:00"] and (s[0]["up"], s[0]["zt"], s[0].get("c")) == (None, None, None)
+    assert (s[1]["up"], s[1]["amt2"], s[1].get("c")) == (900, 3300.0, None)              # 别的字段照旧按分钟带过来
+    payload, _n = _read_day(rt, "2026-12-04")
+    assert [x["t"] for x in payload["samples"] if x.get("c")] == ["15:00"]
+
+
+def test_the_previous_day_s_shenzhen_turnover_comes_from_the_archive_when_the_quote_db_has_none(env):
+    """行情库里前一交易日深证综指的成交额是空的(2026-12-10 晚起生产库这一整列都是空的; 两天前空的还是上证那一列):
+    前一天是新代码采的(采样点里带着深市的累计额)而且走完了 → 「两市成交额」的深市基准改用前一天存档里采到的全天数;
+    前一天是改版前采的、或者盘后重建过的分钟档(没有深市的数)、或者深市的数没采到收盘 → 不补, 卡片退回只比上证的。
+    回看某一天时指数概览里深证综指那一格的成交额同理(用这一天采到的全天数)"""
+    rt, mp = env["rt"], env["mp"]
+    sh = ["1.000001", "2026-12-03", 3657.99, 3673.76, 3649.47, 3664.02, 4.43e8, SH_1203 * 1e8, -0.1]
+    sz = ["0.399106", "2026-12-03", 2090.0, 2095.0, 2085.0, 2089.93, 5.0e8, None, -0.02]            # 前一天的: 空
+    sz_day = ["0.399106", "2026-12-04", 2090.0, 2092.0, 2015.0, 2019.98, 7.1e8, None, -3.35]         # 显示日的: 也空
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS), "index_daily": (IDX_DDL, [tuple(sh), tuple(sz), tuple(sz_day)])})
+    cum = lambda i, _s: round(7200.0 * (i + 1) / 242, 1)                                         # noqa: E731
+    _day_archive(env["db"], "2026-12-03", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s), "amt2": round(8500.0 * (i + 1) / 242, 1)})
+    _day_archive(env["db"], "2026-12-04", lambda i, _s: {"close": 3600 + i, "cumamt": 30.0 * (i + 1), "amt2": 35.0 * (i + 1)})
+    mp.setattr(rt, "_now", lambda: datetime(2026, 12, 5, 10, 0))
+    m = rt.latest()["meta"]
+    assert (m["prev_date"], m["prev_amt"], m["prev_amt2"]) == ("2026-12-03", SH_1203, 8500.0)      # 上证库里就有; 深市的用前一天采到的
+    assert [(x["code"], x["amt"]) for x in m["idxs"] if x["code"] == "sz399106"] == [("sz399106", 8470.0)]
+    for what, prev in (("改版前采的: 没有深市的数", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s)}),
+                       ("采样点里一个深市的数都没有", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s), "amt2": None}),
+                       ("前一天采到的深市数量级不对(小一千倍)", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s), "amt2": round(8.5 * (i + 1) / 242, 1)}),
+                       ("深市的数只采到 11:30", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s),
+                                                             **({"amt2": 4250.0 * (i + 1) / 121} if i <= 120 else {})})):
+        _day_archive(env["db"], "2026-12-03", prev)
+        rt._forget_archives(days=True)                                                 # 以前的存档日被重写了(历史回补就是这么作废缓存的)
+        m = rt.latest()["meta"]
+        assert m["prev_amt"] == SH_1203 and "prev_amt2" not in m, what
+        assert [(x["code"], x["amt"]) for x in m["idxs"] if x["code"] == "sz399106"] == [("sz399106", 8470.0)], what   # 显示日自己的照旧
+    # 缺早盘、采到了收盘的档(午后才开始采): 累计额从开盘起算、末值就是全天的, 但只认走完了的一天(首样本 ≤ 09:35、末样本 ≥ 14:55, 和昨日曲线
+    # 用存档是同一个门槛)— 前一天的是这种档 → 不补; 显示日自己是这种档、库里又没有 → 那一格留空
+    full = lambda base: (lambda i, _s: {"close": 3650 + i, "cumamt": 30.0 * (i + 1), "amt2": round(base * (i + 1) / 242, 1)})   # noqa: E731
+    _day_archive(env["db"], "2026-12-03", full(8500.0), slots=range(121, 242))
+    _day_archive(env["db"], "2026-12-04", full(8470.0), slots=range(121, 242))
+    rt._forget_archives(days=True)
+    m = rt.latest()["meta"]
+    assert m["prev_amt"] == SH_1203 and "prev_amt2" not in m and [(x["code"], x["amt"]) for x in m["idxs"]] == [("sz399106", None)]
+    # 指数库里最近的那一行不是前一交易日(前一交易日那一行还没有: 更新链没跑到): 昨日曲线和前一天存档里采到的数都是 12-03 的,
+    # 库里那一行是 12-02 的 — 深市的基准不拿 12-03 的来配 12-02 的(上证的那一条同理: 两个基准得是同一天的)
+    _day_archive(env["db"], "2026-12-03", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s), "amt2": round(8500.0 * (i + 1) / 242, 1)})
+    _day_archive(env["db"], "2026-12-04", lambda i, _s: {"close": 3600 + i, "cumamt": 30.0 * (i + 1), "amt2": 35.0 * (i + 1)})
+    con = sqlite3.connect(str(env["core"] / "data" / "sentiment.db"))
+    con.execute("DELETE FROM index_daily")
+    con.executemany(f"INSERT INTO index_daily VALUES({','.join('?' * 9)})",
+                    [[c, "2026-12-02", *r] for c, r in (("1.000001", sh[2:]), ("0.399106", sz[2:]))] + [sz_day])
+    con.commit()
+    con.close()
+    rt._stamp.clear()                                                            # 行情库变了: 读它的那几张缓存作废
+    rt._forget_archives(days=True)                                               # 前一天的存档也被重写了
+    m = rt.latest()["meta"]
+    assert (m["prev_date"], m["yday"]["date"]) == ("2026-12-02", "2026-12-03") and "prev_amt2" not in m
+    assert m["prev_amt"] == SH_1203 and m["yday"]["total_yi"] == 7200            # 上证的基准照旧是库里 12-02 那一行的, 不拿 12-03 的换
+    assert m["idxs"][0]["amt"] == 8470.0                                          # 显示日自己采到的照旧
+    con = sqlite3.connect(str(env["core"] / "data" / "sentiment.db"))
+    con.execute("DELETE FROM index_daily")
+    con.executemany(f"INSERT INTO index_daily VALUES({','.join('?' * 9)})", [sh, sz, sz_day])   # 换回前一交易日那一行
+    con.commit()
+    con.close()
+    rt._stamp.clear()
+    rt._forget_archives(days=True)
+    # 按显示日缓存: 前一天的存档没被重写的时候不每次请求都重读它(15 秒一档的存档一天几百 KB)
+    _day_archive(env["db"], "2026-12-03", lambda i, _s: {"close": 3650 + i, "cumamt": cum(i, _s), "amt2": round(8500.0 * (i + 1) / 242, 1)})
+    rt._forget_archives(days=True)
+    assert "prev_amt2" in rt.latest()["meta"]
+    reads = []
+    real = rt._day_samples
+    mp.setattr(rt, "_day_samples", lambda d: reads.append(d) or real(d))
+    assert "prev_amt2" in rt.latest()["meta"] and "prev_amt2" in rt.day("2026-12-04")["meta"] and reads == []
+
+
+def test_the_previous_day_s_shenzhen_baseline_in_the_other_situations(env):
+    """深市基准的另外几种情形(上一条用例只造了「库里是空的」):
+    - 库里有、却和前一天存档里采到的差 25% 以上 → 用采到的; 差在 25% 以内 → 用库里的;
+    - 行情库里连前一交易日那一行都没有(prev_date 是空的): 昨日曲线的日子来自交易日历, 深市基准照样按那一天存档里采到的补;
+    - 算缓存的那一会儿实时库被写过: 这一份照给, 但不留在缓存里;
+    - 交易日历变了(同一个显示日的「前一交易日」换成另一天)而存档没被重写: 缓存跟着行情库作废, 基准换成新那一天的"""
+    rt, mp = env["rt"], env["mp"]
+    sh = ["1.000001", "2026-12-03", 3657.99, 3673.76, 3649.47, 3664.02, 4.43e8, SH_1203 * 1e8, -0.1]
+    sz = ["0.399106", "2026-12-03", 2090.0, 2095.0, 2085.0, 2089.93, 5.0e8, None, -0.02]
+    sz2 = ["0.399106", "2026-12-02", 2080.0, 2085.0, 2075.0, 2080.0, 4.9e8, None, -0.01]
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS), "index_daily": (IDX_DDL, [tuple(sh), tuple(sz), tuple(sz2)])})
+    full = lambda base: (lambda i, _s: {"close": 3650 + i, "cumamt": round(30.0 * (i + 1), 1), "amt2": round(base * (i + 1) / 242, 1)})   # noqa: E731
+    _day_archive(env["db"], "2026-12-03", full(8500.0))
+    _day_archive(env["db"], "2026-12-02", full(8000.0))
+    _day_archive(env["db"], "2026-12-04", lambda i, _s: {"close": 3600 + i, "cumamt": 30.0 * (i + 1), "amt2": 35.0 * (i + 1)})
+    mp.setattr(rt, "_now", lambda: datetime(2026, 12, 5, 10, 0))
+    con = sqlite3.connect(str(env["core"] / "data" / "sentiment.db"))
+
+    def quote_db_changed(sql, args=()):
+        con.execute(sql, args)
+        con.commit()
+        rt._stamp.clear()                                                        # 行情库被写过: 读它的那几张缓存作废
+
+    for what, amt, want in (("库里是空的", None, 8500.0), ("量级对、和采到的差 25% 以上", 5000.0e8, 8500.0),
+                            ("量级对、差在 25% 以内", 8000.0e8, 8000.0), ("量级不对(小一千倍)", 1.0e9, 8500.0)):
+        quote_db_changed("UPDATE index_daily SET amount=? WHERE date='2026-12-03' AND code='0.399106'", (amt,))
+        m = rt.latest()["meta"]
+        assert (m["prev_date"], m["prev_amt"], m["prev_amt2"]) == ("2026-12-03", SH_1203, want), what
+    quote_db_changed("UPDATE index_daily SET amount=NULL WHERE date='2026-12-03' AND code='0.399106'")
+    # 算缓存的那一会儿实时库被写过: 这一份照给, 但不留在缓存里(下一次重读)
+    rt._forget_archives(days=True)
+    reads = []
+    real = rt._day_samples
+
+    def read_and_get_written(d):
+        if d == "2026-12-03" and reads.count("2026-12-03") == 1:                 # 昨日曲线读的是第一回, 深市基准读的是第二回: 这一回读的时候库里被写了
+            rt._cache_gen[0] += 1
+        reads.append(d)
+        return real(d)
+    mp.setattr(rt, "_day_samples", read_and_get_written)
+    assert rt.latest()["meta"]["prev_amt2"] == 8500.0 and "2026-12-04" not in rt._prev_amt2_cache
+    assert rt.latest()["meta"]["prev_amt2"] == 8500.0 and "2026-12-04" in rt._prev_amt2_cache
+    n = len(reads)
+    assert rt.latest()["meta"]["prev_amt2"] == 8500.0 and len(reads) == n
+    # 行情库里连前一交易日那一行都没有: 昨日曲线的日子来自交易日历(12-03), 两个基准都按那一天的存档给
+    quote_db_changed("DELETE FROM index_daily")
+    m = rt.latest()["meta"]
+    assert (m["prev_date"], m["prev_amt"], m["prev_amt2"]) == (None, 7260, 8500.0)
+    # 交易日历变了: 12-03 改成休市 → 前一交易日是 12-02; 存档没被重写, 深市基准的缓存也得跟着行情库作废
+    quote_db_changed("UPDATE calendar SET is_open=0 WHERE cal_date='20261203'")
+    m = rt.latest()["meta"]
+    assert (m["yday"]["date"], m["prev_amt"], m["prev_amt2"]) == ("2026-12-02", 7260, 8000.0)
+    con.close()
+
+
+# ── 提交 1c2da8f 之后第二道评审指出的(2026-12-11) ──
+
+WHOLE = [("09:30", 3685.62, 100.0, 1.0), ("14:14", 3668.0, 200.0, 2.0), ("15:00", 3680.64, 400.0, 4.0)]   # 分钟线源里走完的一天
+
+
+def test_history_backfill_that_repairs_the_day_shown_in_memory_swaps_the_memory_too(env):
+    """收盘后 15:06 那一次盘后重建没拿到分钟线: 实时库里存下的是只有收盘一个点的半日档, 内存里也是它(进程活着, 盘后重建自己认这一天
+    处理过了, 不会再重建)。15:35 的自动历史回补 / 手动的一键回补把库里这一行重建好了 — 以前只写库, 页面的默认视图读的是内存:
+    到第二天开盘(或者重启)之前显示的还是那一个点。只换内存里正显示的那一天; 内存里已经是走完的一天的不拿它换(采样采来的比分钟重建的全)"""
+    rt, mp = env["rt"], env["mp"]
+    _mock_rt_score(mp)
+    # 这条用例里逐分钟情绪是算得出来的(重建出来的末点带着分数): 换不换只看下面这几个条件。「末点没有分数的时候不换」是另一条用例 —
+    # 这里要是也不给分数, 那一道闸会先把「内存里已经是走完的一天」「回补的是别的日子」这两种情形拦住, 这两条判断就没被验到
+    mp.setitem(sys.modules, "rt_score", types.SimpleNamespace(
+        fetch_snapshot=lambda conn: dict(SNAP), compute_rt=lambda conn, s: {"score": -11.0, "v1": -6.4, "stage": "中性偏弱", "comps": dict(COMPS)},
+        rt_series=lambda conn, snap, minutes: [-5.0] * len(minutes)))
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS)})
+    # 把时钟拨开: 每调一回 time.strftime 时刻都不一样(同一秒里「现在」和「刚写进库的那个时刻」恰好相等, 分不出内存记的是哪一个);
+    # 带着时间元组的那种调用是 datetime.strftime 在底下走的, 照旧
+    stamps = iter(itertools.cycle(["2026-12-04 15:36:01", "2026-12-04 15:59:59"]))
+    real_strftime = rt.time.strftime
+    mp.setattr(rt.time, "strftime", lambda fmt, t=None: real_strftime(fmt, t) if t is not None else next(stamps), raising=False)
+    final = {"t": "15:00:00", "close": 3618.69, "cumvol": 5.39e8, "cumamt": 9341.6, "score": -11.0, "v1": -6.4, "stage": "中性偏弱",
+             "zt": 37, "jl": 18.4, "etf": 411.3, "up": 460, "down": 5096, "flat": 41, "amt2": 10891.0, "c": dict(COMPS)}
+    _put_day(env["db"], "2026-12-04", [final], basket="national")
+    rt._state.update(date="2026-12-04", samples=[dict(final)], updated_at="2026-12-04 15:06:03")
+    rt._day_cache["2026-12-04"] = True
+    _put_day(env["db"], "2026-12-02", [{"t": "09:30:03", "close": 3600.0}], basket="national")    # 别的半日档
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-02": WHOLE})
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36)) == {"filled": [], "repaired": ["2026-12-02"], "skipped": 0}
+    assert [x["t"] for x in rt._state["samples"]] == ["15:00:00"] and rt._state["updated_at"] == "2026-12-04 15:06:03"   # 回补的是别的日子: 内存不动
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-02": WHOLE, "2026-12-04": WHOLE})
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36)) == {"filled": [], "repaired": ["2026-12-04"], "skipped": 1}
+    payload, n = _read_day(rt, "2026-12-04")
+    con = sqlite3.connect(str(env["db"]))
+    stamp = con.execute("SELECT updated_at FROM rt_day WHERE date='2026-12-04'").fetchone()[0]
+    con.close()
+    assert n == 3 and rt._state["date"] == "2026-12-04" and rt._state["samples"] == payload["samples"]
+    assert (rt._state["updated_at"], rt._mem_from) == (stamp, {"date": "2026-12-04", "old": False})   # 和库里那一行是同一份
+    mp.setattr(rt, "_now", lambda: datetime(2026, 12, 4, 15, 37))
+    page = rt.latest()
+    assert [x["t"] for x in page["samples"]] == ["09:30", "14:14", "15:00"] and not page["live"] and not page["fallback"]
+    assert (page["samples"][-1]["zt"], page["samples"][-1]["jl"], page["samples"][-1]["etf"]) == (37, 18.4, 411.3)   # 收盘点上盘中才有的数还在
+    assert page["samples"][-1]["score"] == -5.0                                           # 分数是逐分钟算出来的那个, 不拿旧档里收盘那一刻的(−11.0)盖
+    assert page["comps"]["source"] == "tick" and page["comps"]["values"]["zt_count"] == COMPS["zt_count"]
+    assert rt.backfill_today(datetime(2026, 12, 4, 15, 38)) == "have"                   # 这一天已经处理过了: 没有别的地方会再来换内存
+    # 内存里是走完的一天、库里那一行却是半日档(回补跑到一半, 另一个线程的盘后重建先把完整的一份放进了内存): 不拿重建的去换
+    full = [dict(final, t=f"{_hm(i)}:03", zt=30 + i) for i in range(242)]
+    rt._state.update(date="2026-12-03", samples=full, updated_at="2026-12-03 15:05:03")
+    _put_day(env["db"], "2026-12-03", [dict(final, t="14:14:05")], basket="national")
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-03": WHOLE})
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 40))["repaired"] == ["2026-12-03"]
+    assert rt._state["samples"] == full and rt._state["updated_at"] == "2026-12-03 15:05:03"
+    assert _read_day(rt, "2026-12-03")[1] == 3                                        # 库里那一行照旧重建好了
+
+
+def test_a_day_rebuilt_by_history_backfill_keeps_the_sampled_components_on_their_own_minute(env):
+    """历史回补重建半日档: 旧档里那一份分量(一天一份, 在最后一个带着它的采样点上, 比如采到 14:14 的那一个)留在重建出来的同一个分钟的
+    那个点上 — 不按分钟各带一份(以前每个分钟都多一份旧的, 一天约 50 KB, 读的只有最后那一份), 也不丢(收盘后更新链还没跑到的时候,
+    分量面板靠的是它)。那一个采样不在分钟槽里(午休 11:35 / 收盘后 15:05 那几档): 落在它前面最近的那一分钟上"""
+    rt, mp = env["rt"], env["mp"]
+    _mock_rt_score(mp)
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS)})
+    comps = {"zt_count": -80.0, "rsi": -3.4}
+    src = WHOLE[:1] + [("11:30", 3670.0, 150.0, 1.5)] + WHOLE[1:]
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-03": src})
+    for t, minute in (("14:14:05", "14:14"), ("11:35:20", "11:30")):              # 半日档的最后一份分量在分钟槽里 / 在午休那一档上
+        _put_day(env["db"], "2026-12-03", [{"t": "09:30:03", "close": 3685.0}, {"t": t, "close": 3670.0, "zt": 60, "c": comps}],
+                 basket="national")
+        assert rt.backfill_hist(now=datetime(2026, 12, 4, 16, 0))["repaired"] == ["2026-12-03"], t
+        payload, n = _read_day(rt, "2026-12-03")
+        assert n == 4 and [(x["t"], x["c"]) for x in payload["samples"] if x.get("c")] == [(minute, comps)], t
+        # 别的字段(涨停家数)照旧按分钟带、不外推: 旧档那一个采样所在的分钟才有; 午休 / 收盘后那一档不在分钟槽里 → 哪个分钟都没有
+        assert [x["t"] for x in payload["samples"] if x.get("zt")] == ([t[:5]] if t[:5] in ("09:30", "11:30", "14:14", "15:00") else []), t
+        mp.setattr(rt, "_now", lambda: datetime(2026, 12, 5, 10, 0))
+        assert rt.day("2026-12-03")["comps"]["values"] == comps, t                             # 页面的分量面板还是这一份
+
+
+def test_a_day_rebuilt_after_the_close_keeps_the_sampled_components_when_the_closing_point_got_none(env):
+    """盘后重建: 收盘点上现算的分量没算出来(评分没给)→ 旧档里那一份留在它自己的那个分钟上, 不丢; 算出来了就只留收盘那一份"""
+    rt, mp, net = env["rt"], env["mp"], env["net"]
+    _mock_rt_score(mp)
+    mp.setattr(rt, "_fetch_etf_amount_yi", lambda: 580.9)
+    mp.setattr(rt, "_fetch_breadth", lambda now=None: dict(BREADTH))
+    net.bodies["minute/query?code=sh000001"] = json.dumps(
+        {"data": {"sh000001": {"data": {"data": ["0930 3680.0 100", "0945 3670.0 2e8", "1500 3618.69 538890760"]}}}})
+    no_comps = types.SimpleNamespace(fetch_snapshot=lambda conn: dict(SNAP),
+                                     compute_rt=lambda conn, s: {"score": -11.0, "v1": -6.4, "stage": "中性偏弱"},
+                                     rt_series=lambda conn, s, minutes: [None] * len(minutes))
+    mp.setitem(sys.modules, "rt_score", no_comps)
+    # 旧档最后一份分量在哪个采样上 → 落在重建出来的哪个分钟上(分钟线只有 09:30 / 09:45 / 15:00 三个点):
+    # 在分钟槽里 → 同一分钟; 在午休那一档上 → 它前面最近的那一分钟; 在收盘后那一档上 → 15:00
+    for t, minute in (("09:45:50", "09:45"), ("11:35:20", "09:45"), ("15:05:45", "15:00")):
+        rt._state.update(date="2026-12-04", updated_at="x", samples=[{"t": t, "close": 3670.0, "cumvol": 1e8, "cumamt": 2000.0,
+                                                                       "score": -12.0, "c": {"zt_count": -80.0}}])
+        rt._persist_locked()
+        mp.setattr(rt, "_day_cache", {})
+        assert rt.backfill_today(datetime(2026, 12, 4, 15, 30)) == "ok", t
+        assert [(x["t"], x["c"]) for x in rt._state["samples"] if x.get("c")] == [(minute, {"zt_count": -80.0})], t
+
+
+def test_a_turnover_in_the_quote_db_that_contradicts_what_was_sampled_is_replaced_by_the_sampled_one(env):
+    """回看某一天(指数概览 + 开高低收那一份的成交额): 行情库里上证 / 深证综指的成交额量级是对的、却和这一天存档里采到的全天数差了 25% 以上
+    (这一列被重写过、口径不对的那一种)→ 两处都用采到的。以前只在库里是空的、或者量级不对的时候才补。
+    这一天没有采到的那个数(改版前采的存档里没有深市的成交额)→ 没有可补的: 库里量级不对的那一格照旧留空; 别的指数(科创50 一天一百多亿)不看量级"""
+    rt, mp = env["rt"], env["mp"]
+    sh = ("1.000001", "2026-12-04", 3685.62, 3685.62, 3607.62, 3618.69, 5.39e8, None, -1.24)
+    sz = ("0.399106", "2026-12-04", 2090.0, 2092.0, 2015.0, 2019.98, 7.1e8, None, -3.35)
+    star = ("1.000688", "2026-12-04", 1408.16, 1416.28, 1356.61, 1361.08, 1.26e7, 1.2571e11, -1.60)
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS), "index_daily": (IDX_DDL, [sh, sz, star])})
+    own = lambda i, _s: {"close": 3618 - i, "cumamt": round(9341.6 * (i + 1) / 242, 1), "amt2": round(10891.0 * (i + 1) / 242, 1)}   # noqa: E731
+    _day_archive(env["db"], "2026-12-04", own)
+    m = rt.day("2026-12-04")["meta"]
+    assert (m["day"]["amt"], [(x["code"], x["amt"]) for x in m["idxs"]]) == (9341.6, [("sh000001", 9341.6), ("sh000688", 1257.1), ("sz399106", 10891.0)])
+    con = sqlite3.connect(str(env["core"] / "data" / "sentiment.db"))
+    for what, amt_sh, amt_sz in (("库里是空的", None, None), ("量级不对(小一千倍)", 9.3416e8, 1.0891e9),
+                                 ("量级对、数不对(差 25% 以上)", 5000.0e8, 6000.0e8), ("量级对、差在 25% 以内", 8000.0e8, 9000.0e8)):
+        con.execute("UPDATE index_daily SET amount=? WHERE code='1.000001'", (amt_sh,))
+        con.execute("UPDATE index_daily SET amount=? WHERE code='0.399106'", (amt_sz,))
+        con.commit()
+        rt._stamp.clear()                                                      # 行情库被写过: 缓存作废
+        m = rt.day("2026-12-04")["meta"]
+        sh_yi = 8000.0 if amt_sh == 8000.0e8 else 9341.6                        # 和采到的差不到 25% 的那一种: 用库里的
+        sz_yi = 9000.0 if amt_sz == 9000.0e8 else 10891.0
+        assert (m["day"]["amt"], [(x["code"], x["amt"]) for x in m["idxs"]]) == (sh_yi, [("sh000001", sh_yi), ("sh000688", 1257.1), ("sz399106", sz_yi)]), what
+    # 这一天自己采到的数量级不对(存档被写坏、单位错了的那种): 不拿来盖库里的; 库里也是空的就留空
+    con.execute("UPDATE index_daily SET amount=NULL WHERE code IN ('1.000001', '0.399106')")
+    con.commit()
+    rt._stamp.clear()
+    _day_archive(env["db"], "2026-12-04", lambda i, _s: {"close": 3618 - i, "cumamt": round(9.3416 * (i + 1) / 242, 3), "amt2": round(10.891 * (i + 1) / 242, 3)})
+    m = rt.day("2026-12-04")["meta"]
+    assert (m["day"]["amt"], [(x["code"], x["amt"]) for x in m["idxs"]]) == (None, [("sh000001", None), ("sh000688", 1257.1), ("sz399106", None)])
+    _day_archive(env["db"], "2026-12-04", lambda i, _s: {"close": 3618 - i, "cumamt": 9341.6 * (i + 1) / 242}, new=False)   # 改版前采的: 没有深市的数
+    con.execute("UPDATE index_daily SET amount=9.3416e8 WHERE code='1.000001'")
+    con.execute("UPDATE index_daily SET amount=1.0891e9 WHERE code='0.399106'")
+    con.commit()
+    con.close()
+    m = rt.day("2026-12-04")["meta"]
+    assert (m["day"]["amt"], [(x["code"], x["amt"]) for x in m["idxs"]]) == (9341.6, [("sh000001", 9341.6), ("sh000688", 1257.1), ("sz399106", None)])   # 深市那一格没有可补的: 不写「11 亿」
+
+
+RAW_DDL = ("CREATE TABLE IF NOT EXISTS daily(ts_code TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL, "
+           "pre_close REAL, change REAL, pct_chg REAL, vol REAL, amount REAL, PRIMARY KEY(ts_code, trade_date))")
+
+
+def _raw_daily(core, rows):
+    """临时目录里的个股日线库(core/data/raw_daily.db): rows = [(代码, 交易日 YYYYMMDD, pct_chg | None), …]; 库已经有了就往里追加"""
+    con = sqlite3.connect(str(core / "data" / "raw_daily.db"))
+    con.execute(RAW_DDL)
+    con.executemany("INSERT INTO daily VALUES(?,?,0,0,0,0,0,0,?,0,0)", rows)
+    con.commit()
+    con.close()
+
+
+def test_the_closing_flat_count_comes_from_the_per_stock_daily_db(env):
+    """行情库 mood_raw 只记上涨 / 下跌 —— 按 pct_chg > 0 / < 0 数的, 平盘两边都不算, 表里也没有平盘这一列(core/fetch_daily.py;
+    2026-12-10 的生产库 4671 / 786 / 123: 不算平盘「上涨占比」是 85.6%, 算上是 83.7%)。收盘的平盘家数从个股日线库
+    (core/data/raw_daily.db)数那一天 pct_chg = 0 的行数, 随 mood 一起给页面(mood.flat_count)。
+    mood_raw 的范围逐日不同(更新链算它的那一天, tushare 的返回里有没有北交所的行不一定: 2026-10-30 ~ 12-10 的 30 个交易日里
+    14 天含北交所、14 天不含、2 天差一只): 个股日线库里两组各数一遍(全部行 / 不含北交所), 哪一组的上涨 / 下跌离 mood_raw 的数最近,
+    就用哪一组的平盘 —— 12-03 那种日子全部行的平盘 176 家里有 16 家是北交所的。
+    没有这个库、库里还没有这一天、读不到(更新链正写着)→ 不给这一项, 页面上退回采样里的平盘; mood 自己没有、或者上涨 / 下跌缺一个时也不给。
+    查过的按日记在进程里, 个股日线库文件变了才再查; 读不到的不记(记下来就成了「这一天没有」)"""
+    rt, mp = env["rt"], env["mp"]
+    rows = [("1.000001", "2026-12-04", 3685.62, 3685.62, 3607.62, 3618.69, 5.39e8, 9.3416e11, -1.24)]
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS), "index_daily": (IDX_DDL, rows), "mood_raw": (MOOD_DDL, MOOD_ROWS)})
+    con = sqlite3.connect(str(env["core"] / "data" / "sentiment.db"))
+
+    def mood_of(up, down):
+        con.execute("UPDATE mood_raw SET up_count=?, down_count=? WHERE date='2026-12-04'", (up, down))
+        con.commit()
+        return rt._meta("2026-12-04")["mood"]
+
+    m = mood_of(460, 5096)
+    assert "flat_count" not in m and (m["up_count"], m["down_count"]) == (460, 5096)      # 个股日线库还不存在: 别的照给
+    # 12-04 这一天: 沪深 涨 2 跌 1 平 2, 北交所 涨 1 跌 1 平 1, 还有一行 pct_chg 是空的 → 全部行 涨 3 跌 2 平 3, 不含北交所 涨 2 跌 1 平 2
+    _raw_daily(env["core"], [("000001.SZ", "20261204", 1.5), ("000002.SZ", "20261204", 0.0), ("000003.SZ", "20261204", None),
+                             ("000004.SZ", "20261204", 0), ("000005.SZ", "20261204", -2.0), ("000006.SH", "20261204", 3.0),
+                             ("920001.BJ", "20261204", 2.0), ("830001.BJ", "20261204", -3.0), ("830002.BJ", "20261204", 0.0),
+                             ("000001.SZ", "20261203", 0.0)])
+    for what, up, down, want in (("mood 等于全部行(12-10 那种日子)", 3, 2, 3), ("mood 等于不含北交所的(12-03 那种日子)", 2, 1, 2),
+                                 ("和两组都差几只(有一只后来改过, 12-02 那种): 用离得近的那一组", 1, 1, 2),
+                                 ("离全部行近", 20, 2, 3), ("离两组一样远: 用全部行的", 2, 2, 3)):
+        m = mood_of(up, down)
+        assert (m["up_count"], m["down_count"], m["flat_count"]) == (up, down, want), what
+    for what, up, down in (("上涨 / 下跌都是空的", None, None), ("只有上涨", 460, None)):
+        assert "flat_count" not in mood_of(up, down), what                                # 平盘是给上涨 / 下跌配分母的: 那两个不成对就不给
+    assert rt._meta("2026-12-03")["mood"]["flat_count"] == 1
+    _raw_daily(env["core"], [("000009.SZ", "20261120", 0.0)])                            # mood_raw 里没有这一天: 平盘不挂到任何地方
+    assert rt._meta("2026-11-20")["mood"] is None and rt._closing_flat("2026-11-20", 1, 1) == 1
+    assert rt._closing_flat("2026-11-19", 1, 1) is None and "2026-11-19" in rt._flat_cache["days"]   # 个股日线库里没有这一天: 记下来
+    calls = []
+    real = rt._count_breadth
+    mp.setattr(rt, "_count_breadth", lambda d: calls.append(d) or real(d))
+    assert rt._meta("2026-12-03")["mood"]["flat_count"] == 1 and rt._closing_flat("2026-11-19", 1, 1) is None
+    assert calls == ["20261203"]                                                          # 查不到的那个日子记着, 不重查
+    _raw_daily(env["core"], [("000010.SZ", "20261204", 0.0), ("000011.SZ", "20261119", 0.0)])   # 更新链写过了(文件变了): 从头再查
+    calls.clear()
+    m = mood_of(460, 5096)
+    assert m["flat_count"] == 4 and rt._closing_flat("2026-11-19", 1, 1) == 1             # 12-04 多了一家平盘的
+    assert sorted(calls) == ["20261119", "20261204"]
+    # 算的那一会儿别的线程见文件变了、换了一张新缓存: 按旧文件算出来的这一份不写进新的那张
+    def racing(d):
+        got = real(d)
+        rt._flat_cache["days"] = {}                                                      # 另一个线程: _flat_cache.update(sig=…, days={})
+        return got
+    mp.setattr(rt, "_count_breadth", racing)
+    assert rt._closing_flat("2026-12-05", 1, 1) is None and rt._flat_cache["days"] == {}
+    mp.setattr(rt, "_count_breadth", lambda d: real(d))
+    # 更新链正写着(个股日线库是滚动日志模式, 读连接进不来): 最多等 _RAW_READ_TIMEOUT, 当没有; 不记进缓存 —
+    # 写方回滚了(文件没变)也不会一直当成「这一天没有」
+    mp.setattr(rt, "_RAW_READ_TIMEOUT", 0.2, raising=False)
+    _raw_daily(env["core"], [("000012.SZ", "20261118", 0.0)])
+    writer = sqlite3.connect(str(env["core"] / "data" / "raw_daily.db"))
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        assert rt._closing_flat("2026-11-18", 1, 1) is None and "2026-11-18" not in rt._flat_cache["days"]
+    finally:
+        writer.rollback()
+        writer.close()
+    assert rt._closing_flat("2026-11-18", 1, 1) == 1
+    con.close()
+
+def _swap_setup(env, last):
+    """历史回补换内存的前置: 内存 / 库里只有 last 这一个点(15:06 的盘后重建没拿到分钟线), 分钟线源里有走完的一天"""
+    rt, mp = env["rt"], env["mp"]
+    for stale in (env["core"] / "data").glob("sentiment.db*"):                    # 这条用例里要来回搭几遍
+        stale.unlink()
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS)})
+    _put_day(env["db"], "2026-12-04", [last], basket="national")
+    rt._state.update(date="2026-12-04", samples=[dict(last)], updated_at="2026-12-04 15:06:03")
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-04": WHOLE})
+    return rt, mp
+
+
+def test_history_backfill_keeps_the_closing_score_when_the_minute_scores_could_not_be_computed(env):
+    """历史回补里逐分钟情绪算不出来(rt_series 抛了异常, 或者一个都没算出): 重建出来的样本一个分数都没有 —
+    库里那一行丢了收盘分数是改版前就有的; 换内存之后默认视图上「实时情绪」那张卡也变成「--」(内存里那个带着收盘分数的点被换掉了)。
+    现在: 旧档最后一个带分数的采样点上的分数 / 档位留在重建出来的同一个分钟的那个点上(盘后重建是拿现算的收盘值补在末点上的,
+    历史回补没有现算的, 只有旧档里那一个); 末点还是没有分数、而内存里那个点有 → 不换内存(库里照旧重建好)"""
+    final = {"t": "15:00:00", "close": 3618.69, "cumvol": 5.39e8, "cumamt": 9341.6, "score": -11.0, "v1": -6.4, "stage": "中性偏弱"}
+
+    def raises(conn, snap, minutes):
+        raise RuntimeError("行情库被更新链占着")
+
+    for how, series in (("一个都没算出", lambda conn, snap, minutes: [None] * len(minutes)), ("抛了异常", raises)):
+        rt, mp = _swap_setup(env, final)
+        mp.setitem(sys.modules, "rt_score", types.SimpleNamespace(rt_series=series))
+        mp.setitem(sys.modules, "db", types.SimpleNamespace(connect=lambda: sqlite3.connect(":memory:")))
+        assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36))["repaired"] == ["2026-12-04"], how
+        got = rt.latest()["samples"]
+        assert [(x["t"], x.get("score"), x.get("v1"), x.get("stage")) for x in got] == [
+            ("09:30", None, None, None), ("14:14", None, None, None), ("15:00", -11.0, -6.4, "中性偏弱")], how
+        payload, n = _read_day(rt, "2026-12-04")
+        assert n == 3 and payload["samples"][-1]["score"] == -11.0, how
+    # 旧档是截尾的(最后一个带分数的采样在 14:14): 分数留在 14:14 那个点上; 末点(15:00)还是没有分数, 内存里那个点有 → 不换
+    cut = {"t": "14:14:05", "close": 3670.0, "cumvol": 1e8, "cumamt": 6000.0, "score": -12.5, "v1": -9.0, "stage": "中性偏弱"}
+    rt, mp = _swap_setup(env, cut)
+    mp.setitem(sys.modules, "rt_score", types.SimpleNamespace(rt_series=lambda conn, snap, minutes: [None] * len(minutes)))
+    mp.setitem(sys.modules, "db", types.SimpleNamespace(connect=lambda: sqlite3.connect(":memory:")))
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36))["repaired"] == ["2026-12-04"]
+    payload, n = _read_day(rt, "2026-12-04")
+    assert n == 3 and [(x["t"], x.get("score")) for x in payload["samples"]] == [("09:30", None), ("14:14", -12.5), ("15:00", None)]
+    assert rt._state["samples"] == [cut] and rt.latest()["samples"][-1]["score"] == -12.5         # 内存没换: 默认视图上那个点还在
+    # 逐分钟情绪算出来了: 那个点是算出来的分数, 不拿旧档里那一刻的盖掉; 末点有分数 → 换内存
+    rt, mp = _swap_setup(env, cut)
+    mp.setitem(sys.modules, "rt_score", types.SimpleNamespace(rt_series=lambda conn, snap, minutes: [-5.0] * len(minutes)))
+    mp.setitem(sys.modules, "db", types.SimpleNamespace(connect=lambda: sqlite3.connect(":memory:")))
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36))["repaired"] == ["2026-12-04"]
+    assert [(x["t"], x["score"]) for x in rt.latest()["samples"]] == [("09:30", -5.0), ("14:14", -5.0), ("15:00", -5.0)]
+    # 内存里那一个点本来就没有分数、换进去的末点也没有: 该换还是换(换进去的那一份价格 / 量额到 15:00, 库里那一行就是它)
+    bare = {"t": "15:00:00", "close": 3618.69, "cumvol": 5.39e8, "cumamt": 9341.6}
+    rt, mp = _swap_setup(env, bare)
+    mp.setitem(sys.modules, "rt_score", types.SimpleNamespace(rt_series=lambda conn, snap, minutes: [None] * len(minutes)))
+    mp.setitem(sys.modules, "db", types.SimpleNamespace(connect=lambda: sqlite3.connect(":memory:")))
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 15, 36))["repaired"] == ["2026-12-04"]
+    assert [x["t"] for x in rt._state["samples"]] == ["09:30", "14:14", "15:00"]
+    # 旧档里带分数的采样点有好几个: 取最后那一个(截尾的档里上午那些都是半路的分)
+    new = [rt._blank("09:30"), rt._blank("14:14"), rt._blank("15:00")]
+    rt._carry_closing_score(new, [{"t": "10:00:03", "score": -3.0, "v1": -1.0, "stage": "中性"}, dict(cut)])
+    assert [(x["t"], x["score"], x["stage"]) for x in new] == [("09:30", None, None), ("14:14", -12.5, "中性偏弱"), ("15:00", None, None)]
+
+
+def test_history_backfill_uses_the_last_sample_that_has_components(env):
+    """旧档里有好几份分量的(这次修之前重建过的日子): 取最后那一份, 不是最早的"""
+    rt, mp = env["rt"], env["mp"]
+    _mock_rt_score(mp)
+    _sentiment_db(env["core"], {"calendar": (CAL_DDL, CAL_ROWS)})
+    _put_day(env["db"], "2026-12-03", [{"t": "09:30:03", "close": 3685.0, "c": {"zt_count": 10.0}}, {"t": "14:14:05", "close": 3670.0, "c": {"zt_count": -80.0}}],
+             basket="national")
+    mp.setattr(rt, "_hist_src_days", lambda: {"2026-12-03": WHOLE})
+    assert rt.backfill_hist(now=datetime(2026, 12, 4, 16, 0))["repaired"] == ["2026-12-03"]
+    payload, _n = _read_day(rt, "2026-12-03")
+    assert [(x["t"], x["c"]) for x in payload["samples"] if x.get("c")] == [("14:14", {"zt_count": -80.0})]

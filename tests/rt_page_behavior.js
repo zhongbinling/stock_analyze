@@ -122,7 +122,8 @@ test('回看改版前的存档日: 涨停结构、涨跌家数用行情库里的
   assert(t[0].startsWith(`上证指数 ${f(s.close[i])} ${sgn(s.close[i] - PREV_CLOSE)}`), t[0]);
   assert(t[1] === `上证成交额 ${yi(s.cumamt[i])} 较昨日全天 ${sgn((s.cumamt[i] / S.META.prev_amt - 1) * 100)}% 这一天的存档里没有深市的数 昨日全天 ${yi(S.META.prev_amt)}`, t[1]);
   assert(t[3] === `涨停 / 跌停 ${m.zt_count} / ${m.dt_count} 炸板率 ${f(m.zb_rate, 1)}% 最高 ${m.lb_max} 板 · 接力率 ${f(m.jl_rate, 1)}% 收盘值(行情库)`, t[3]);
-  assert(t[4] === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count) * 100, 1)}% 平盘 -- · 涨跌比 ${f(m.up_count / m.down_count, 2)} 收盘值(行情库)`, t[4]);
+  // 收盘的平盘家数也在行情库那一份数据里(mood.flat_count, 服务端从个股日线库数的): 改版前的存档日采样里没有平盘, 占比照样把平盘算进分母
+  assert(t[4] === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count + m.flat_count) * 100, 1)}% 平盘 ${m.flat_count} · 涨跌比 ${f(m.up_count / m.down_count, 2)} 收盘值(行情库)`, t[4]);
   assert(t[2].endsWith(`当日收盘评分 ${sgn(d.comps.stored, 1)}`), t[2]);
 });
 
@@ -182,6 +183,25 @@ test('指数概览晚一步才回来: 先画分时和情绪, 回来之后再补�
   assert(w.el('rtIdx').innerHTML.split('<div class="rtc">').length === 4, '三个指数');
   assert(w.el('rtGlobal').innerText.includes('恒生指数') && w.el('rtIdxHead').innerText === '指数概览 · 行情时间 12-04 10:29');
   assert(w.el('rtKpis').innerHTML.includes(`开 ${f(S.quotes().idx[0].open)} ·`), '回来之后上证的开高低收换成了行情里的');
+});
+
+test('进回看之前发出去的行情概览这时候才回来: 不画 — 指标卡和指数概览还是那一天的, 外围行情不显示', async () => {
+  let release;
+  const gate = new Promise(res => { release = res; });
+  const P = await open({responses: {'api/rt/quotes': () => gate}}), w = P.world;
+  const q = S.quotes(), d = S.closed();
+  assert(q.idx[0].open !== d.meta.day.open, '夹具: 行情概览里的开盘价和行情库里的不是一个数');
+  w.clickDay('2026-12-04');                                                   // 行情概览还没回来, 先进了回看
+  await w.settle();
+  release(q);
+  await w.flush(120);
+  const t = tiles(w.el('rtKpis').innerHTML);
+  assert(t.length === 5 && t[0].includes(`开 ${f(d.meta.day.open)} · 高 ${f(d.meta.day.high)} · 低 ${f(d.meta.day.low)}`), t[0]);
+  assert(w.el('rtGlobalWrap').style.display === 'none' && w.el('rtIdxHead').innerText.startsWith('指数概览 · 2026-12-04 收盘'), w.el('rtIdxHead').innerText);
+  assert(w.el('rtIdx').innerHTML.split('<div class="rtc">').length === 3, '还是行情库里那两个指数');
+  w.el('btnToday').onclick();                                                 // 回到当日: 这一份行情概览已经回来了, 不用再等
+  await w.settle();
+  assert(w.el('rtKpis').innerHTML.includes(`开 ${f(q.idx[0].open)} ·`) && w.el('rtGlobalWrap').style.display === '');
 });
 
 test('回看某一天: 指数概览换成行情库里那一天的收盘, 外围行情不显示; 回到当日后恢复', async () => {
@@ -293,7 +313,7 @@ test('分时主图的提示框: 时刻、上证和涨跌幅、昨日同时刻、
     [CSS.light['--muted'], `${f(V.zb(i), 1)}%`, '炸板率'], [CSS.light['--muted'], `${V.lb(i)}`, '最高连板'], [CSS.light['--muted'], `${f(V.jl(i), 1)}%`, '接力率']]
     .map(([c2, v, nm]) => `<div style="white-space:nowrap"><i style="display:inline-block;width:14px;height:2px;background:${c2};vertical-align:middle;margin:0 6px 3px 0"></i><b>${v}</b> <span style="color:${CSS.light['--muted']}">${nm}</span></div>`).join(''), pt);
   const bt = P.world.opt('breadth').tooltip.formatter([{dataIndex: i}]);
-  assert(bt.includes(`<b>${V.up(i)}</b>`) && bt.includes(`<b>${V.down(i)}</b>`) && bt.includes(`<b>${V.flat(i)}</b>`) && bt.includes(`<b>${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}%</b> <span style="color:${CSS.light['--muted']}">上涨占比</span>`), bt);
+  assert(bt.includes(`<b>${V.up(i)}</b>`) && bt.includes(`<b>${V.down(i)}</b>`) && bt.includes(`<b>${V.flat(i)}</b>`) && bt.includes(`<b>${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}%</b> <span style="color:${CSS.light['--muted']}">上涨占比(采样)</span>`), bt);   // 标明是采样里那一刻的: 走完的一天指标卡上的占比用的是收盘值, 和 15:00 这一格不是一个数(12-10: 83.7% 对 83.2%)
   const et = P.world.opt('etf').tooltip.formatter([{dataIndex: i}]);
   assert(et === `<b>${hm(i)}</b>` + [[PAL.light[4], `${f(V.etf(i), 1)} 亿`, '当日累计'], [CSS.light['--muted'], `${f(308.3 * (i + 1) / MINUTES, 1)} 亿`, '昨日累计']]
     .map(([c2, v, nm]) => `<div style="white-space:nowrap"><i style="display:inline-block;width:14px;height:2px;background:${c2};vertical-align:middle;margin:0 6px 3px 0"></i><b>${v}</b> <span style="color:${CSS.light['--muted']}">${nm}</span></div>`).join(''), et);
@@ -323,6 +343,20 @@ test('分量面板: 15 个分量按组分栏, 条从中间往两边(正红负绿
   assert(row('amp')[2] === barOf(COMPS.amp) && row('lb_max')[2] === barOf(COMPS.lb_max));
   const contrib = Object.keys(COMPS).map(k => COMPS[k] * WEIGHTS[k] / wsum).reduce((a, b) => a + b, 0);
   assert(f(contrib, 1) === f(RAW, 1), '各分量的贡献加起来 = 今日合成');
+});
+
+test('分量面板: 只有几个分量在场的时候, 「对今日合成的贡献」按在场的分量的权重归一(全部 15 个都在的时候权重之和正好是 1, 除数写错了分不出来)', async () => {
+  const d = S.closed(), vals = {zt_count: -80, rsi: -40};            // 只有两个在场: 权重之和离 1 很远
+  const wsum = WEIGHTS.zt_count + WEIGHTS.rsi;
+  assert(wsum < 0.5, wsum);
+  const raw = (vals.zt_count * WEIGHTS.zt_count + vals.rsi * WEIGHTS.rsi) / wsum;
+  d.comps = {source: 'tick', values: vals, weights: {...WEIGHTS}, labels: {...LABEL}, raw: +raw.toFixed(1), stored: null};
+  const html = (await open({responses: {'api/rt/latest': () => d}})).world.el('rtComp').innerHTML;
+  assert((html.match(/class="rtr"/g) || []).length === 2, '只列在场的两个');
+  const of = k => ({zt_count: '涨停家数', rsi: '14日RSI'})[k] + `: 分位分 ${sgn(vals[k], 1)} · 权重 ${f(WEIGHTS[k] * 100, 0)}% · 对今日合成的贡献 ${sgn(vals[k] * WEIGHTS[k] / wsum, 1)}`;
+  assert(sgn(raw, 1) !== sgn(vals.zt_count * WEIGHTS.zt_count + vals.rsi * WEIGHTS.rsi, 1), '夹具: 归不归一结果不一样');
+  assert(html.includes(`title="${of('zt_count')}">`) && html.includes(`title="${of('rsi')}">`), html.match(/title="[^"]*"/g).join(' | '));
+  assert(html.includes(`今日合成(平滑前) <b>${sgn(raw, 1)}</b>`), '表头里的今日合成是服务端给的');
 });
 
 test('分量面板: 回看老存档日用当日收盘的分量; 没有分量就写明', async () => {
@@ -499,8 +533,49 @@ test('走完的一天: 涨停结构、涨跌家数用行情库里的收盘值(�
   assert(V.jl(i) !== m.jl_rate && V.zt(i) !== m.zt_count, '夹具: 采样点里的和收盘值不是一个数');
   const t = tiles((await open({responses: {'api/rt/latest': () => d}})).world.el('rtKpis').innerHTML);
   assert(t[3] === `涨停 / 跌停 ${m.zt_count} / ${m.dt_count} 炸板率 ${f(m.zb_rate, 1)}% 最高 ${m.lb_max} 板 · 接力率 ${f(m.jl_rate, 1)}% 收盘值(行情库)`, t[3]);
-  assert(t[4] === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count + V.flat(i)) * 100, 1)}% `
-    + `平盘 ${V.flat(i)} · 涨跌比 ${f(m.up_count / m.down_count, 2)} 收盘值(行情库)`, t[4]);     // 行情库里没有平盘家数: 那一个用采样点里的
+  // 「上涨占比」的分母里要有平盘: 行情库的收盘值只记上涨 / 下跌(按 pct_chg > 0 / < 0 数的, 平盘两边都不算), 收盘的平盘家数服务端从个股日线库
+  // 数出来给页面(mood.flat_count)。三个数都是收盘值 → 占比是全天全体股票的(12-10 生产库: 4671 / 786 / 123 → 83.7%);
+  // 不算平盘是 85.6%(12-03: 3368 / 1690, 同一范围的平盘 160 家 → 64.6%, 不算平盘 66.6%)— 2026-12-11 有一版这么改过, 当天撤掉
+  assert(m.flat_count > 0 && m.flat_count !== V.flat(i), '夹具: 收盘的平盘家数和采样里的不是一个数');
+  assert(t[4] === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count + m.flat_count) * 100, 1)}% `
+    + `平盘 ${m.flat_count} · 涨跌比 ${f(m.up_count / m.down_count, 2)} 收盘值(行情库)`, t[4]);
+  const noFlat = S.closed();
+  noFlat.meta = {...noFlat.meta, mood: {...m, flat_count: undefined}};   // 服务端没给收盘的平盘(个股日线库里还没有这一天 / 老服务): 平盘用采样里的, 注明「含」
+  const t6 = tiles((await open({responses: {'api/rt/latest': () => noFlat}})).world.el('rtKpis').innerHTML)[4];
+  assert(t6 === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count + V.flat(i)) * 100, 1)}% `
+    + `平盘 ${V.flat(i)} · 涨跌比 ${f(m.up_count / m.down_count, 2)} 含收盘值(行情库)`, t6);
+  const mixed = S.closed();
+  mixed.meta = {...mixed.meta, mood: {...m, down_count: null, flat_count: undefined}};   // 收盘值里只有上涨家数: 上涨 / 下跌要成对(同一个范围、同一个时刻), 不拿采样里的来配 → 三个都用采样里的
+  const t4 = tiles((await open({responses: {'api/rt/latest': () => mixed}})).world.el('rtKpis').innerHTML)[4];
+  assert(t4 === `上涨 / 下跌家数 ${V.up(i)} / ${V.down(i)} 上涨占比 ${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}% `
+    + `平盘 ${V.flat(i)} · 涨跌比 ${f(V.up(i) / V.down(i), 2)}`, t4);                  // 一个都不是收盘值: 不注明
+  const half = S.closed();
+  half.meta = {...half.meta, mood: {...m, down_count: null}};                           // 收盘的平盘有、下跌没有: 平盘也不单拿收盘的来配采样里的那一对
+  const t8 = tiles((await open({responses: {'api/rt/latest': () => half}})).world.el('rtKpis').innerHTML)[4];
+  assert(t8 === `上涨 / 下跌家数 ${V.up(i)} / ${V.down(i)} 上涨占比 ${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}% `
+    + `平盘 ${V.flat(i)} · 涨跌比 ${f(V.up(i) / V.down(i), 2)}`, t8);
+  const noUd = S.closed();
+  noUd.meta = {...noUd.meta, mood: {...m, up_count: null, down_count: null}};           // 收盘的上涨 / 下跌都没有、平盘有: 三个数都是采样里的, 不拿收盘的平盘来配
+  const t9 = tiles((await open({responses: {'api/rt/latest': () => noUd}})).world.el('rtKpis').innerHTML)[4];
+  assert(t9 === `上涨 / 下跌家数 ${V.up(i)} / ${V.down(i)} 上涨占比 ${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}% `
+    + `平盘 ${V.flat(i)} · 涨跌比 ${f(V.up(i) / V.down(i), 2)}`, t9);
+  // 平盘一个数都没有(改版前的存档日、个股日线库里也没有这一天): 分母里只能不算它(占比偏高一两个点), 平盘写「--」
+  const old = S.closed();
+  old.meta = {...old.meta, mood: {...m, flat_count: undefined}};
+  old.samples = old.samples.map(x => ({...x, flat: undefined}));
+  const t7 = tiles((await open({responses: {'api/rt/latest': () => old}})).world.el('rtKpis').innerHTML)[4];
+  assert(t7 === `上涨 / 下跌家数 ${m.up_count} / ${m.down_count} 上涨占比 ${f(m.up_count / (m.up_count + m.down_count) * 100, 1)}% `
+    + `平盘 -- · 涨跌比 ${f(m.up_count / m.down_count, 2)} 收盘值(行情库)`, t7);
+  // 2026-12-10 的生产数据: 收盘值 4671 / 786, 个股日线库里平盘 123 → 83.7%; 采样里采到的平盘是 129 → 83.6%
+  const real = S.closed();
+  real.meta = {...real.meta, mood: {...m, up_count: 4671, down_count: 786, flat_count: 123}};
+  const kpi = tiles((await open({responses: {'api/rt/latest': () => real}})).world.el('rtKpis').innerHTML)[4];
+  assert(kpi.startsWith('上涨 / 下跌家数 4671 / 786 上涨占比 83.7% 平盘 123 · 涨跌比 5.94 收盘值(行情库)'), kpi);
+  const all = S.closed();
+  all.meta = {...all.meta, mood: null};                             // 收盘值一个都没有: 上涨 / 下跌 / 平盘都是采样里的(同一个口径), 平盘照旧算进去
+  const t5 = tiles((await open({responses: {'api/rt/latest': () => all}})).world.el('rtKpis').innerHTML)[4];
+  assert(t5 === `上涨 / 下跌家数 ${V.up(i)} / ${V.down(i)} 上涨占比 ${f(V.up(i) / (V.up(i) + V.down(i) + V.flat(i)) * 100, 1)}% `
+    + `平盘 ${V.flat(i)} · 涨跌比 ${f(V.up(i) / V.down(i), 2)}`, t5);
   const live = S.live(60), P = await open({responses: {'api/rt/latest': () => live}});       // 盘中: 还没有收盘值, 用采样点里的
   assert(tiles(P.world.el('rtKpis').innerHTML)[3] === `涨停 / 跌停 ${V.zt(59)} / ${V.dt(59)} 炸板率 ${f(V.zb(59), 1)}% 最高 ${V.lb(59)} 板 · 接力率 ${f(V.jl(59), 1)}%`);
   const wait = S.closed();
@@ -778,6 +853,56 @@ test('时间轴: 午休两头的 11:30 和 13:00 是挨着的两个类目 — 13
   assert(P.world.opt('main').xAxis.slice(0, 2).every(x => x.axisLabel === undefined && x.show === false), '主图上面两格不出时间轴');
   const ladder = P.world.opt('ladder').xAxis;                                     // 连板梯队横轴是「几板」, 不是时间
   assert((Array.isArray(ladder) ? ladder[0] : ladder).data.every(v => / 板$/.test(v)));
+});
+
+test('盘中而某一张分时小图没有数(连板梯队要 tushare 的涨停名单, 来源降级时没有): 写「今天还没有…」和原因, 不写成「这一天的存档里没有」', async () => {
+  const d = S.live(60);                                       // 12-11 拿真实数据源演练: tushare 解析不了域名、走了东财降级源, 采样点里 lbd 是空的
+  d.samples = d.samples.map(x => { const y = {...x}; delete y.lbd; return y; });
+  const w = (await open({responses: {'api/rt/latest': () => d}})).world;
+  assert(w.opt('ladder').title.subtext === '今天还没有连板梯队(涨停名单的来源没给逐股连板数)', w.opt('ladder').title.subtext);
+  const d2 = S.live(60);
+  d2.samples = d2.samples.map(x => ({...x, up: null, down: null, flat: null}));
+  const w2 = (await open({responses: {'api/rt/latest': () => d2}})).world;
+  assert(w2.opt('breadth').title.subtext === '今天还没有涨跌家数(接口没取到; 盘中每 15 秒采一次)', w2.opt('breadth').title.subtext);
+  const R = await open();                                     // 回看改版前的存档日: 还是「这一天的存档里没有」
+  R.world.clickDay('2026-12-02');
+  await R.world.settle();
+  assert(R.world.opt('ladder').title.subtext === '这一天的存档里没有连板梯队');
+  assert(R.world.opt('breadth').title.subtext === '这一天的存档里没有涨跌家数(收盘值见指标卡)');
+  // 午休里(11:35 ~ 12:55 不是交易时段, live 是假的)显示的还是今天这一份: 来源一上午不可用时, 连板梯队照样写「今天还没有…」—
+  // 以前按 live 判, 午休里写回「这一天的存档里没有…」、12:55 再换过来。收盘后的今天也一样; 指标卡上的说明同理
+  const lunch = {...S.live(60), live: false, now: '2026-12-04 11:45:00'};
+  lunch.samples = lunch.samples.map(x => { const y = {...x}; delete y.lbd; delete y.zt; delete y.dt; delete y.zb; delete y.lb; delete y.jl; return y; });
+  const L = (await open({responses: {'api/rt/latest': () => lunch}})).world;
+  assert(L.opt('ladder').title.subtext === '今天还没有连板梯队(涨停名单的来源没给逐股连板数)', L.opt('ladder').title.subtext);
+  assert(tiles(L.el('rtKpis').innerHTML)[3] === '涨停 / 跌停 -- / -- 炸板率 --% 最高 -- 板 · 接力率 --% 今天还没有涨停结构', tiles(L.el('rtKpis').innerHTML)[3]);
+  const after = {...lunch, now: '2026-12-04 18:00:00'};                       // 收盘后的今天
+  const A = (await open({responses: {'api/rt/latest': () => after}})).world;
+  assert(A.opt('ladder').title.subtext.startsWith('今天还没有连板梯队') && tiles(A.el('rtKpis').innerHTML)[3].endsWith('今天还没有涨停结构'));
+  const past = {...lunch, now: '2026-12-05 11:45:00'};                        // 同样不是交易时段, 但显示的是以前的那一天: 照旧
+  const P = (await open({responses: {'api/rt/latest': () => past}})).world;
+  assert(P.opt('ladder').title.subtext === '这一天的存档里没有连板梯队' && tiles(P.el('rtKpis').innerHTML)[3].endsWith('这一天的存档里没有涨停结构'));
+  // 开盘前(09:15 ~ 09:30, 采样还没落进任何一分钟): 三张图上写中性的那一句, 不写原因 — 接口是取到了的(09:25 之后采样点里已经有涨停家数),
+  // 只是还没有分钟; 以前写「今天还没有涨停结构(快照接口没取到)」, 原因是错的
+  const pre = {...S.live(60), now: '2026-12-04 09:22:00', updated_at: '2026-12-04 09:21:48'};   // 像真的开盘前报文: 服务端的时刻、更新时刻都在 09:30 之前
+  pre.samples = pre.samples.filter(x => x.t < '09:30');
+  const O = (await open({responses: {'api/rt/latest': () => pre}})).world;
+  for (const id of ['pool', 'breadth', 'ladder']) assert(O.opt(id).title.subtext === '09:30 起有分时', id + ': ' + O.opt(id).title.subtext);
+  const preKpis = tiles(O.el('rtKpis').innerHTML);                                     // 指标卡上的说明也是这一句(以前卡上写「今天还没有…」、图上写「09:30 起有分时」)
+  const NOTE = '09:30 起有分时';
+  assert(preKpis.slice(3).map(t => t.slice(-NOTE.length)).join('|') === [NOTE, NOTE].join('|'), preKpis.slice(3).join(' | '));
+  // 来源给了名单、那一刻一只涨停的都没有(lbd 是空对象; 来源没给的是空值): 不写成「来源没给」
+  const empty = S.live(60);
+  empty.samples = empty.samples.map(x => ({...x, lbd: {}}));
+  const E = (await open({responses: {'api/rt/latest': () => empty}})).world;
+  assert(E.opt('ladder').title.subtext === '今天还没有涨停的(名单里一只都没有)', E.opt('ladder').title.subtext);
+  // 成交额卡上「这一天的存档里没有深市的数」也按「是不是今天」判(同一条规则的另一个入口, 改版前就有这句): 开盘前写「09:30 起有分时」;
+  // 今天有了分钟、采样点里却没有深市的数 → 写「今天还没有深市的数」和原因; 以前的日子照旧
+  assert(preKpis[1] === `上证成交额 -- 较昨日全天 --% 09:30 起有分时 昨日全天 ${yi(S.META.prev_amt)}`, preKpis[1]);
+  const noSz = S.live(60);
+  noSz.samples = noSz.samples.map(x => ({...x, amt2: undefined}));
+  const t1 = tiles((await open({responses: {'api/rt/latest': () => noSz}})).world.el('rtKpis').innerHTML)[1];
+  assert(t1.startsWith(`上证成交额 ${yi(noSz._s.cumamt[59])} 较昨日同时刻 `) && t1.includes(' 今天还没有深市的数(快照接口没给) 昨日全天 '), t1);
 });
 
 (async () => {

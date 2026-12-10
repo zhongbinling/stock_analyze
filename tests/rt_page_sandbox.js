@@ -105,7 +105,7 @@ function live(upto = 60) {
 function closed() {
   const d = rawDay();
   const close = d.s.close[MINUTES - 1];
-  const mood = {zt_count: 37, dt_count: 57, zb_rate: 42.2, lb_max: 6, jl_rate: 18.4, up_count: 460, down_count: 5096};
+  const mood = {zt_count: 37, dt_count: 57, zb_rate: 42.2, lb_max: 6, jl_rate: 18.4, up_count: 460, down_count: 5096, flat_count: 22};   // 收盘值; 平盘 22 取自个股日线库
   return {date: '2026-12-04', updated_at: '2026-12-04 15:05:45', samples: d.samples, live: false, fallback: true, enabled: true,
           now: '2026-12-05 10:00:00', health: {age_s: 64455, poller_alive: true}, comps: compsOf('tick', -10.1), _s: d.s,
           meta: {...META, mood, day: {open: d.s.close[0], high: Math.max(...d.s.close), low: Math.min(...d.s.close), close, pct: -1.24, amt: 9341.6},
@@ -120,7 +120,7 @@ function oldDay() {
     zt: (i < 72 || i === MINUTES - 1) ? x.zt : null, jl: (i < 72 || i === MINUTES - 1) ? x.jl : null, etf: x.etf}));
   return {date: '2026-12-02', updated_at: '2026-12-02 15:05:45', samples, live: false, enabled: true, now: '2026-12-05 10:00:00',
           health: {age_s: 250000, poller_alive: true}, comps: compsOf('close', -1.6),
-          meta: {...META, mood: {zt_count: 83, dt_count: 0, zb_rate: 25.9, lb_max: 9, jl_rate: 62.5, up_count: 3507, down_count: 1540},
+          meta: {...META, mood: {zt_count: 83, dt_count: 0, zb_rate: 25.9, lb_max: 9, jl_rate: 62.5, up_count: 3507, down_count: 1540, flat_count: 170},   // 12-02 收盘值; 这一天的上涨 / 下跌不含北交所, 平盘 170 是同一范围的(全部行是 174)
                  yday: {date: '2026-12-01', total_yi: 8000, points: {'09:30': 60.0, '09:31': 305.1}, px: {'09:30': 3600.5, '09:31': 3601.0}},
                  yday_etf: {date: '2026-12-01', total_yi: 400.0, points: {'09:30': 0.4, '09:31': 2.0}}}, _s: d.s};
 }

@@ -138,6 +138,17 @@ def test_heal_duplicate_anchor_single_insert(env, monkeypatch):
     assert s.count("10:01") == 1 and s.count("10:29") == 1
 
 
+def test_heal_log_says_how_many_blocks_it_filled(env, monkeypatch, capsys):
+    """日志里「补 N 点(M 块)」的块数要真: 以前打的时候块已经取空了, 每回都是「(0块)」(2026-12-11 拿真实数据演练时看到「补15点(0块)」)"""
+    env._state.update(date=TODAY, samples=[
+        {"t": "09:35:00", "close": 1.0, "cumvol": 1e8, "score": -19.0, "stage": "偏冷"},
+        {"t": "10:30:10", "close": 2.0, "cumvol": 2e8, "score": -19.5, "stage": "偏冷"}])
+    _mock_deps(monkeypatch, [_minute(9, m) for m in range(30, 60)]
+               + [_minute(10, m) for m in range(0, 40)])
+    assert env._heal_gaps(datetime(2026, 11, 6, 10, 31), {}) == 5 + 54
+    assert "补59点(2块)" in capsys.readouterr().out
+
+
 def test_heal_persisted_and_prefix_count(env, monkeypatch):
     """自愈落库(重启水合可见) + 早于09:40不判"""
     env._state.update(date=TODAY, samples=[{"t": "09:45:22", "close": 3627.0,
